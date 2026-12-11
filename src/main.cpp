@@ -114,8 +114,8 @@ static uint16_t adcReadCh(uint8_t ch) {
 }
 
 static uint8_t decodeLadderBtn(uint16_t v) {
-  if (v <= BTN_SAVE_MAX) return 1U; // Save BMP button
-  if (((int)ladderIdleAdc - (int)v) > BTN_USB_MIN_DROP) return 2U; // USB MSC toggle button
+  if (v <= BTN_SAVE_MAX) return 1U;
+  if (((int)ladderIdleAdc - (int)v) > BTN_USB_MIN_DROP) return 2U;
   return 0U;
 }
 
@@ -805,12 +805,11 @@ void loop() {
   drawCrosshair((int)imgX + (31 - (minIdx % 32)) * 8 + 4, (int)imgY + (minIdx / 32) * 8 + 4, 0xF81F);
   drawCrosshair((int)imgX + 128, (int)imgY + 96, 0xFFFF);
 
-  // Landscape HUD with live PA1 ladder reading ("A1:xxxx")
-  char buf[32];
+  // Clean landscape HUD (A1 readout removed)
+  char buf[24];
   int minI = (int)roundf(minT), maxI = (int)roundf(maxT), ctrI = (int)roundf(toGrid[12 * 32 + 16]);
-  snprintf(buf, sizeof(buf), "CTR:%dC  ", ctrI); drawText(4, 8, buf, 0xFFFF, 0x0000);
-  snprintf(buf, sizeof(buf), "A1:%4u IMG:%u ", (unsigned)dbgLadderAdc, (unsigned)nextImgSlot);
-  drawText(110, 8, buf, 0x07E0, 0x0000);
+  snprintf(buf, sizeof(buf), "CTR:%dC  ", ctrI); drawText(4,   8, buf, 0xFFFF, 0x0000);
+  snprintf(buf, sizeof(buf), "IMG:%u  ", (unsigned)nextImgSlot); drawText(230, 8, buf, 0x07E0, 0x0000);
   snprintf(buf, sizeof(buf), "%3dC", maxI); drawText(290, 24,  buf, 0xF800, 0x0000);
   snprintf(buf, sizeof(buf), "%3dC", minI); drawText(290, 208, buf, 0xF81F, 0x0000);
   snprintf(buf, sizeof(buf), "MIN:%dC  MAX:%dC   ", minI, maxI); drawText(4, 224, buf, 0xFFFF, 0x0000);
