@@ -172,6 +172,14 @@ static uint8_t i2cReadByte(uint8_t sendAck) {
 }
 static bool i2cProbeMlx33(void) {
   i2cActivateBus();
+  // I2C bus recovery: if slave is holding SDA low, clock SCL up to 9 times
+  sdaHigh();
+  for (uint8_t i = 0; i < 9U && sdaRead() == 0U; ++i) {
+    sclLow();  i2cDelay();
+    sclHigh(); i2cDelay();
+  }
+  i2cStop();
+
   sdaLow(); i2cDelay(); sdaHigh(); i2cDelay();
   if (sdaRead() == 0U) return false;
   i2cStart();
@@ -342,8 +350,7 @@ static void mlxCalculateTo(const MlxCal *c, uint8_t subpage, float emissivity) {
   float trK4 = trK * trK * trK * trK;
   float ta_r = trK4 - (trK4 - taK4) / emissivity;
 
-  float ksTo2 = c->ksTo[1];
-  float ksTo2Factor = 1.0f - ksTo2 * 273.15f;
+  float ksTo2Factor = 1.0f - c->ksTo[1] * 273.15f;
 
   for (int row = 0; row < 24; ++row) {
     for (int col = 0; col < 32; ++col) {
@@ -357,10 +364,7 @@ static void mlxCalculateTo(const MlxCal *c, uint8_t subpage, float emissivity) {
       float alphaComp = (c->alpha[idx] - c->tGC * c->cpAlpha[subpage]) * (1.0f + c->ksTa * dTa);
       if (alphaComp <= 1e-12f) continue;
 
-      float a3 = alphaComp * alphaComp * alphaComp;
-      float sxArg = a3 * irData + a3 * alphaComp * ta_r;
-      float sx = (sxArg > 0.0f) ? (ksTo2 * sqrtf(sqrtf(sxArg))) : 0.0f;
-      float denom = alphaComp * ksTo2Factor + sx;
+      float denom = alphaComp * ksTo2Factor;
       if (fabsf(denom) < 1e-12f) continue;
 
       float to4 = irData / denom + ta_r;
@@ -513,7 +517,7 @@ static void drawVerticalGradientBar(void) {
   GPIOA->BSRR = (1U << 3);
 }
 
-// ---------- Fast Integer Save BMP (64x48) ----------
+// ---------- Fast Integer Save BMP (64x48, horizontally un-mirrored) ----------
 static void saveBmpToFlash(int32_t minFixed, int32_t spanFixed) {
   if (nextImgSlot >= MAX_IMG_SLOTS) nextImgSlot = 0;
   uint32_t baseAddr = IMG_DATA_OFFSET + (uint32_t)nextImgSlot * IMG_SLOT_SIZE;
@@ -530,17 +534,19 @@ static void saveBmpToFlash(int32_t minFixed, int32_t spanFixed) {
   page[18] = 64; page[22] = 48;
   page[26] = 1;  page[28] = 24;
 
+  int32_t scaleQ12 = (255L << 12) / spanFixed;
   uint32_t writeAddr = baseAddr;
   uint32_t pIdx = 54;
   for (int y = 47; y >= 0; --y) {
     int y0 = y >> 1, y1 = (y0 < 23) ? y0 + 1 : 23, wy = y & 1;
     const int16_t *r0 = &tFixed[y0 * 32], *r1 = &tFixed[y1 * 32];
     for (int x = 0; x < 64; ++x) {
-      int x0 = x >> 1, x1 = (x0 < 31) ? x0 + 1 : 31, wx = x & 1;
+      int mx = 63 - x; // match horizontal un-flip
+      int x0 = mx >> 1, x1 = (x0 < 31) ? x0 + 1 : 31, wx = mx & 1;
       int32_t top = r0[x0] * (2 - wx) + r0[x1] * wx;
       int32_t bot = r1[x0] * (2 - wx) + r1[x1] * wx;
       int32_t val = (top * (2 - wy) + bot * wy) >> 2;
-      int32_t idx = ((val - minFixed) * 255) / spanFixed;
+      int32_t idx = ((val - minFixed) * scaleQ12) >> 12;
       if (idx < 0) idx = 0; else if (idx > 255) idx = 255;
       uint16_t c565 = rgb565Lut[idx];
       uint8_t bgr[3] = {
@@ -631,7 +637,8 @@ void setup() {
     mlxWriteWord(MLX_CTRL1_REG, ctrl1);
   }
 
-  i2cDelayCycles = 40U;
+  // Fast I2C for RAM reads (MLX90640 supports FM+ on RAM)
+  i2cDelayCycles = 20U;
 
   for (int i = 0; i < 768; ++i) toGrid[i] = 25.0f;
   delay(200);
@@ -691,8 +698,9 @@ void loop() {
     minFixed = mid - 32;
     spanFixed = 64;
   }
+  int32_t scaleQ12 = (255L << 12) / spanFixed;
 
-  // Fast 8x integer bilinear upscale: 32x24 -> 256x192
+  // Fast 8x integer bilinear upscale (256x192, horizontally un-mirrored)
   const uint16_t imgX = 4U, imgY = 24U;
   GPIOA->BRR = (1U << 3);
   setWindow(imgX, imgY, imgX + 255U, imgY + 191U);
@@ -704,13 +712,14 @@ void loop() {
     for (int sy = 0; sy < 8; ++sy) {
       int wy0 = 8 - sy;
       for (int col = 0; col < 32; ++col) {
-        int cNext = (col < 31) ? col + 1 : 31;
-        int32_t v0 = (r0[col]   * wy0 + r1[col]   * sy) >> 3;
-        int32_t v1 = (r0[cNext] * wy0 + r1[cNext] * sy) >> 3;
-        int32_t step = (v1 - v0);
+        int srcCol  = 31 - col;
+        int srcNext = (srcCol > 0) ? srcCol - 1 : 0;
+        int32_t v0 = (r0[srcCol]  * wy0 + r1[srcCol]  * sy) >> 3;
+        int32_t v1 = (r0[srcNext] * wy0 + r1[srcNext] * sy) >> 3;
+        int32_t step = v1 - v0;
         for (int sx = 0; sx < 8; ++sx) {
           int32_t val = v0 + ((step * sx) >> 3);
-          int32_t idx = ((val - minFixed) * 255) / spanFixed;
+          int32_t idx = ((val - minFixed) * scaleQ12) >> 12;
           if (idx < 0) idx = 0; else if (idx > 255) idx = 255;
           writeBus(rgb565Lut[idx]);
         }
@@ -720,8 +729,8 @@ void loop() {
   GPIOA->BSRR = (1U << 3);
 
   // Hot spot (Red), Cold spot (Blue), Center (White)
-  drawCrosshair((int)imgX + (maxIdx % 32) * 8 + 4, (int)imgY + (maxIdx / 32) * 8 + 4, 0xF800);
-  drawCrosshair((int)imgX + (minIdx % 32) * 8 + 4, (int)imgY + (minIdx / 32) * 8 + 4, 0x001F);
+  drawCrosshair((int)imgX + (31 - (maxIdx % 32)) * 8 + 4, (int)imgY + (maxIdx / 32) * 8 + 4, 0xF800);
+  drawCrosshair((int)imgX + (31 - (minIdx % 32)) * 8 + 4, (int)imgY + (minIdx / 32) * 8 + 4, 0x001F);
   drawCrosshair((int)imgX + 128, (int)imgY + 96, 0xFFFF);
 
   // Landscape HUD + live PA1 button ADC readout ("B:xxxx")
