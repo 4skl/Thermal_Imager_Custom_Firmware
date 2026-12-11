@@ -1,7 +1,11 @@
 #include <Arduino.h>
+#include <SPI.h>
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
+#include "usb_msc.h"
 
+// LCD pins
 #define LCD_CS   PA3
 #define LCD_RS   PA2
 #define LCD_WR   PC15
@@ -9,14 +13,26 @@
 #define LCD_RST  PC13
 #define LCD_BL   PA8
 
-// I2C wiring (external pull-ups detected on PA15 and PA9)
-// If the screen stays Red, swap SDA_PIN (9U) and SCL_PIN (15U).
+// MLX90640 Soft I2C
 #define SDA_PORT GPIOA
 #define SDA_PIN  15U
 #define SCL_PORT GPIOA
 #define SCL_PIN  9U
 #define MLX_ADDR 0x33U
 
+// XT25F128B SPI1 Flash
+#define FLASH_CS PA4
+
+// ADC Inputs
+#define PIN_BAT_ADC PA0
+#define PIN_BTN_ADC PA1
+
+// Button ladder ADC thresholds (12-bit: 0..4095) — tune via GDB `p dbgBtnAdc`
+#define BTN_NONE_MIN 3600U
+#define BTN1_MAX     1500U   // Button 1: Capture BMP
+#define BTN2_MAX     3200U   // Button 2: Toggle USB MSC mode
+
+// MLX90640 constants
 #define MLX_EE_START          0x2400U
 #define MLX_EE_WORDS          832U
 #define MLX_RAM_START         0x0400U
@@ -27,27 +43,20 @@
 #define MLX_STATUS_DATA_READY (1U << 3)
 #define MLX_STATUS_SUBPAGE    (1U << 0)
 
+// XT25F128B geometry
+#define FLASH_SECTOR_SIZE     4096U
+#define IMG_SLOT_SIZE         16384U // 16 KB per 64x48x24-bit BMP (9270 bytes)
+#define IMG_DATA_OFFSET       65536U // First 64 KB reserved
+
 struct MlxCal {
-  float kVdd;
-  float vdd25;
-  float kvPTAT;
-  float ktPTAT;
-  float vPTAT25;
-  float alphaPTAT;
-  float gainEE;
-  float tGC;
-  float ksTa;
-  float ksTo[4];
-  float cpAlpha[2];
-  float cpOffset[2];
-  float cpKv;
-  float cpKta;
-  float kv[4];        // [0]=RO_CO, [1]=RE_CO, [2]=RO_CE, [3]=RE_CE
-  float ktaScaleDiv;  // 2^ktaScale1
+  float kVdd, vdd25, kvPTAT, ktPTAT, vPTAT25, alphaPTAT;
+  float gainEE, tGC, ksTa, ksTo[4];
+  float cpAlpha[2], cpOffset[2], cpKv, cpKta;
+  float kv[4], ktaScaleDiv;
   uint8_t resolutionEE;
   float alpha[768];
   int16_t offset[768];
-  int16_t kta[768];   // numerator before dividing by 2^ktaScale1
+  int16_t kta[768];
   bool valid;
 };
 
@@ -58,276 +67,195 @@ static uint16_t *auxData  = ramBuf + MLX_FRAME_WORDS;
 static float toGrid[768];
 static uint8_t resolutionReg = 2U;
 static bool mlxReady = false;
+static bool usbMode = false;
+static uint16_t nextImgSlot = 0;
 
-// Debug helpers (inspect with gdb: p dbgCtrl1 / p dbgStatus)
-static volatile uint16_t dbgCtrl1 = 0xFFFFU;
-static volatile uint16_t dbgStatus = 0xFFFFU;
+static volatile uint16_t dbgBtnAdc = 4095U;
+static volatile uint8_t  dbgFlashId[3] = {0, 0, 0};
 
-static inline void i2cDelay(void) {
-  for (volatile uint16_t i = 0; i < 80U; ++i) {
-    __NOP();
+// ---------- Minimal 5x7 Font ----------
+static const uint8_t font5x7[][5] = {
+  {0x3E,0x51,0x49,0x45,0x3E}, // 0
+  {0x00,0x42,0x7F,0x40,0x00}, // 1
+  {0x42,0x61,0x51,0x49,0x46}, // 2
+  {0x21,0x41,0x45,0x4B,0x31}, // 3
+  {0x18,0x14,0x12,0x7F,0x10}, // 4
+  {0x27,0x45,0x45,0x45,0x39}, // 5
+  {0x3C,0x4A,0x49,0x49,0x30}, // 6
+  {0x01,0x71,0x09,0x05,0x03}, // 7
+  {0x36,0x49,0x49,0x49,0x36}, // 8
+  {0x06,0x49,0x49,0x29,0x1E}, // 9
+  {0x00,0x60,0x60,0x00,0x00}, // 10: .
+  {0x08,0x08,0x08,0x08,0x08}, // 11: -
+  {0x3E,0x41,0x41,0x41,0x22}, // 12: C
+  {0x7F,0x02,0x0C,0x02,0x7F}, // 13: M
+  {0x00,0x41,0x7F,0x41,0x00}, // 14: I
+  {0x7F,0x04,0x08,0x10,0x7F}, // 15: N
+  {0x7E,0x11,0x11,0x11,0x7E}, // 16: A
+  {0x63,0x14,0x08,0x14,0x63}, // 17: X
+  {0x3F,0x40,0x40,0x40,0x3F}, // 18: U
+  {0x46,0x49,0x49,0x49,0x31}, // 19: S
+  {0x7F,0x49,0x49,0x49,0x36}, // 20: B
+  {0x7F,0x49,0x49,0x49,0x41}, // 21: E
+  {0x7F,0x09,0x19,0x29,0x46}, // 22: R
+  {0x3E,0x41,0x41,0x41,0x3E}, // 23: O
+  {0x7F,0x08,0x14,0x22,0x41}, // 24: K
+  {0x01,0x01,0x7F,0x01,0x01}, // 25: T
+  {0x1F,0x20,0x40,0x20,0x1F}, // 26: V
+  {0x00,0x00,0x00,0x00,0x00}  // 27: space
+};
+
+static int fontIndex(char ch) {
+  if (ch >= '0' && ch <= '9') return ch - '0';
+  switch (ch) {
+    case '.': return 10; case '-': return 11; case 'C': return 12; case 'M': return 13;
+    case 'I': return 14; case 'N': return 15; case 'A': return 16; case 'X': return 17;
+    case 'U': return 18; case 'S': return 19; case 'B': return 20; case 'E': return 21;
+    case 'R': return 22; case 'O': return 23; case 'K': return 24; case 'T': return 25;
+    case 'V': return 26; default: return 27;
   }
 }
 
+// ---------- Soft I2C (PA9 / PA15) ----------
+static inline void i2cDelay(void) {
+  for (volatile uint16_t i = 0; i < 80U; ++i) __NOP();
+}
 static inline void sdaHigh(void) { SDA_PORT->BSRR = (1U << SDA_PIN); }
 static inline void sdaLow(void)  { SDA_PORT->BRR  = (1U << SDA_PIN); }
 static inline void sclHigh(void) { SCL_PORT->BSRR = (1U << SCL_PIN); }
 static inline void sclLow(void)  { SCL_PORT->BRR  = (1U << SCL_PIN); }
-
-static inline uint8_t sdaRead(void) {
-  return (SDA_PORT->IDR & (1U << SDA_PIN)) ? 1U : 0U;
-}
-
-static void restoreLcdBusPins(void) {
-  GPIOB->CRL = 0x33333333;
-  GPIOB->CRH = 0x33333333;
-}
+static inline uint8_t sdaRead(void) { return (SDA_PORT->IDR & (1U << SDA_PIN)) ? 1U : 0U; }
 
 static void i2cActivateBus(void) {
-  // PA15 (CRH [31:28]) and PA9 (CRH [7:4]) -> 50 MHz open-drain (0x7)
   GPIOA->CRH = (GPIOA->CRH & ~((0xFU << 28) | (0xFU << 4))) | (0x7U << 28) | (0x7U << 4);
-  sdaHigh();
-  sclHigh();
-  i2cDelay();
+  sdaHigh(); sclHigh(); i2cDelay();
 }
-
-static void i2cReleaseBus(void) {
-  sdaHigh();
-  sclHigh();
-  i2cDelay();
-}
-
 static void i2cStart(void) {
-  // Raise SDA before SCL so repeated START does not generate a STOP
-  sdaHigh();
-  i2cDelay();
-  sclHigh();
-  i2cDelay();
-  sdaLow();
-  i2cDelay();
-  sclLow();
-  i2cDelay();
+  sdaHigh(); i2cDelay(); sclHigh(); i2cDelay(); sdaLow(); i2cDelay(); sclLow(); i2cDelay();
 }
-
 static void i2cStop(void) {
-  sdaLow();
-  i2cDelay();
-  sclHigh();
-  i2cDelay();
-  sdaHigh();
-  i2cDelay();
+  sdaLow(); i2cDelay(); sclHigh(); i2cDelay(); sdaHigh(); i2cDelay();
 }
-
 static void i2cWriteBit(uint8_t bit) {
-  if (bit) {
-    sdaHigh();
-  } else {
-    sdaLow();
-  }
-  i2cDelay();
-  sclHigh();
-  i2cDelay();
-  sclLow();
-  i2cDelay();
+  if (bit) sdaHigh(); else sdaLow();
+  i2cDelay(); sclHigh(); i2cDelay(); sclLow(); i2cDelay();
 }
-
 static uint8_t i2cReadBit(void) {
-  sdaHigh();
-  i2cDelay();
-  sclHigh();
-  i2cDelay();
+  sdaHigh(); i2cDelay(); sclHigh(); i2cDelay();
   uint8_t v = sdaRead();
-  sclLow();
-  i2cDelay();
+  sclLow(); i2cDelay();
   return v;
 }
-
 static int i2cWriteByte(uint8_t byte) {
-  for (uint8_t i = 0; i < 8; ++i) {
-    i2cWriteBit((byte >> (7 - i)) & 1U);
-  }
-  uint8_t ack = i2cReadBit();
-  return (ack == 0U) ? 0 : -1;
+  for (uint8_t i = 0; i < 8; ++i) i2cWriteBit((byte >> (7 - i)) & 1U);
+  return (i2cReadBit() == 0U) ? 0 : -1;
 }
-
 static uint8_t i2cReadByte(uint8_t sendAck) {
   uint8_t val = 0;
-  for (uint8_t i = 0; i < 8; ++i) {
-    if (i2cReadBit()) {
-      val |= (uint8_t)(1U << (7 - i));
-    }
-  }
-  if (sendAck) {
-    sdaLow();
-  } else {
-    sdaHigh();
-  }
-  i2cDelay();
-  sclHigh();
-  i2cDelay();
-  sclLow();
-  i2cDelay();
+  for (uint8_t i = 0; i < 8; ++i) if (i2cReadBit()) val |= (uint8_t)(1U << (7 - i));
+  if (sendAck) sdaLow(); else sdaHigh();
+  i2cDelay(); sclHigh(); i2cDelay(); sclLow(); i2cDelay();
   return val;
 }
-
 static bool i2cProbeMlx33(void) {
   i2cActivateBus();
-  sdaLow();
-  i2cDelay();
-  sdaHigh();
-  i2cDelay();
-  if (sdaRead() == 0U) {
-    i2cReleaseBus();
-    return false;
-  }
+  sdaLow(); i2cDelay(); sdaHigh(); i2cDelay();
+  if (sdaRead() == 0U) return false;
   i2cStart();
-  int rc = i2cWriteByte((uint8_t)(MLX_ADDR << 1) | 0x00U);
+  int rc = i2cWriteByte((uint8_t)(MLX_ADDR << 1));
   i2cStop();
-  i2cReleaseBus();
   return (rc == 0);
 }
-
 static int mlxReadWords(uint16_t addr, uint16_t count, uint16_t *out) {
   i2cActivateBus();
   i2cStart();
-  if (i2cWriteByte((uint8_t)(MLX_ADDR << 1) | 0x00U) != 0 ||
+  if (i2cWriteByte((uint8_t)(MLX_ADDR << 1)) != 0 ||
       i2cWriteByte((uint8_t)(addr >> 8)) != 0 ||
-      i2cWriteByte((uint8_t)(addr & 0xFFU)) != 0) {
-    i2cStop();
-    i2cReleaseBus();
-    return -1;
-  }
-
+      i2cWriteByte((uint8_t)(addr & 0xFFU)) != 0) { i2cStop(); return -1; }
   i2cStart();
-  if (i2cWriteByte((uint8_t)(MLX_ADDR << 1) | 0x01U) != 0) {
-    i2cStop();
-    i2cReleaseBus();
-    return -1;
-  }
-
-  uint8_t hiByte = 0;
+  if (i2cWriteByte((uint8_t)(MLX_ADDR << 1) | 1U) != 0) { i2cStop(); return -1; }
+  uint8_t hi = 0;
   uint16_t nBytes = (uint16_t)(count * 2U);
   for (uint16_t i = 0; i < nBytes; ++i) {
     uint8_t b = i2cReadByte((i + 1U < nBytes) ? 1U : 0U);
-    if ((i & 1U) == 0U) {
-      hiByte = b;
-    } else {
-      out[i / 2U] = ((uint16_t)hiByte << 8) | b;
-    }
+    if ((i & 1U) == 0U) hi = b; else out[i / 2U] = ((uint16_t)hi << 8) | b;
   }
-
   i2cStop();
-  i2cReleaseBus();
   return 0;
 }
-
 static int mlxReadWordsChunked(uint16_t startAddr, uint16_t totalWords, uint16_t *dst) {
-  const uint16_t chunk = 32U;
-  for (uint16_t off = 0; off < totalWords; off += chunk) {
-    uint16_t n = chunk;
-    if ((uint16_t)(off + n) > totalWords) {
-      n = (uint16_t)(totalWords - off);
-    }
-    if (mlxReadWords((uint16_t)(startAddr + off), n, dst + off) != 0) {
-      return -1;
-    }
+  for (uint16_t off = 0; off < totalWords; off += 32U) {
+    uint16_t n = (totalWords - off > 32U) ? 32U : (uint16_t)(totalWords - off);
+    if (mlxReadWords((uint16_t)(startAddr + off), n, dst + off) != 0) return -1;
   }
   return 0;
 }
-
 static int mlxWriteWord(uint16_t addr, uint16_t val) {
   i2cActivateBus();
   i2cStart();
-  if (i2cWriteByte((uint8_t)(MLX_ADDR << 1) | 0x00U) != 0 ||
+  if (i2cWriteByte((uint8_t)(MLX_ADDR << 1)) != 0 ||
       i2cWriteByte((uint8_t)(addr >> 8)) != 0 ||
       i2cWriteByte((uint8_t)(addr & 0xFFU)) != 0 ||
       i2cWriteByte((uint8_t)(val >> 8)) != 0 ||
-      i2cWriteByte((uint8_t)(val & 0xFFU)) != 0) {
-    i2cStop();
-    i2cReleaseBus();
-    return -1;
-  }
+      i2cWriteByte((uint8_t)(val & 0xFFU)) != 0) { i2cStop(); return -1; }
   i2cStop();
-  i2cReleaseBus();
   return 0;
 }
 
+// ---------- MLX90640 Calibration & Math ----------
 static inline int16_t s16(uint16_t v) { return (int16_t)v; }
-
 static inline int16_t signExtend(uint16_t val, uint8_t bits) {
   uint16_t signBit = (uint16_t)(1U << (bits - 1U));
   return (val & signBit) ? (int16_t)(val - (uint16_t)(1U << bits)) : (int16_t)val;
 }
 
 static bool mlxExtractCal(const uint16_t *ee, MlxCal *c) {
-  // VDD parameters (0x2433 = ee[51])
-  int8_t kvddRaw = (int8_t)((ee[51] & 0xFF00U) >> 8);
-  c->kVdd = (float)kvddRaw * 32.0f;
+  c->kVdd = (float)(int8_t)((ee[51] & 0xFF00U) >> 8) * 32.0f;
   if (fabsf(c->kVdd) < 1.0f) return false;
+  c->vdd25 = ((float)(int16_t)(ee[51] & 0x00FFU) - 256.0f) * 32.0f - 8192.0f;
 
-  int16_t vdd25Raw = (int16_t)(ee[51] & 0x00FFU);
-  c->vdd25 = ((float)vdd25Raw - 256.0f) * 32.0f - 8192.0f;
-
-  // Ta parameters (0x2431 = ee[49], 0x2432 = ee[50], 0x2410 = ee[16])
   c->vPTAT25 = (float)s16(ee[49]);
   c->kvPTAT  = (float)signExtend((ee[50] & 0xFC00U) >> 10, 6) / 4096.0f;
   c->ktPTAT  = (float)signExtend(ee[50] & 0x03FFU, 10) / 8.0f;
   if (fabsf(c->ktPTAT) < 0.001f) return false;
-
   c->alphaPTAT = (float)((ee[16] & 0xF000U) >> 12) / 4.0f + 8.0f;
 
-  // Gain (0x2430 = ee[48])
   c->gainEE = (float)s16(ee[48]);
   if (fabsf(c->gainEE) < 1.0f) return false;
 
-  // Resolution & scales (0x2438 = ee[56])
   c->resolutionEE = (uint8_t)((ee[56] & 0x3000U) >> 12);
-  uint8_t kvScale   = (uint8_t)((ee[56] & 0x0F00U) >> 8);
-  uint8_t ktaScale1 = (uint8_t)(((ee[56] & 0x00F0U) >> 4) + 8U);
-  uint8_t ktaScale2 = (uint8_t)(ee[56] & 0x000FU);
-  float kvScaleDiv  = powf(2.0f, (float)kvScale);
-  c->ktaScaleDiv    = powf(2.0f, (float)ktaScale1);
+  float kvScaleDiv = powf(2.0f, (float)((ee[56] & 0x0F00U) >> 8));
+  c->ktaScaleDiv   = powf(2.0f, (float)(((ee[56] & 0x00F0U) >> 4) + 8U));
+  int16_t ktaRemShift = (int16_t)(1U << (ee[56] & 0x000FU));
 
-  // Kv_avg (0x2434 = ee[52])
   c->kv[0] = (float)signExtend((ee[52] & 0xF000U) >> 12, 4) / kvScaleDiv;
   c->kv[1] = (float)signExtend((ee[52] & 0x0F00U) >> 8,  4) / kvScaleDiv;
   c->kv[2] = (float)signExtend((ee[52] & 0x00F0U) >> 4,  4) / kvScaleDiv;
   c->kv[3] = (float)signExtend(ee[52] & 0x000FU,         4) / kvScaleDiv;
 
-  // Kta_avg (0x2436 = ee[54], 0x2437 = ee[55])
-  int16_t ktaRC[4];
-  ktaRC[0] = (int8_t)((ee[54] & 0xFF00U) >> 8);
-  ktaRC[1] = (int8_t)(ee[54] & 0x00FFU);
-  ktaRC[2] = (int8_t)((ee[55] & 0xFF00U) >> 8);
-  ktaRC[3] = (int8_t)(ee[55] & 0x00FFU);
+  int16_t ktaRC[4] = {
+    (int8_t)((ee[54] & 0xFF00U) >> 8), (int8_t)(ee[54] & 0x00FFU),
+    (int8_t)((ee[55] & 0xFF00U) >> 8), (int8_t)(ee[55] & 0x00FFU)
+  };
 
-  // KsTa & TGC (0x243C = ee[60])
   c->ksTa = (float)(int8_t)((ee[60] & 0xFF00U) >> 8) / 8192.0f;
   c->tGC  = (float)(int8_t)(ee[60] & 0x00FFU) / 32.0f;
 
-  // KsTo (0x243D = ee[61], 0x243E = ee[62], 0x243F = ee[63])
   float ksToScale = powf(2.0f, (float)((ee[63] & 0x000FU) + 8U));
   c->ksTo[0] = (float)(int8_t)(ee[61] & 0x00FFU) / ksToScale;
   c->ksTo[1] = (float)(int8_t)((ee[61] & 0xFF00U) >> 8) / ksToScale;
   c->ksTo[2] = (float)(int8_t)(ee[62] & 0x00FFU) / ksToScale;
   c->ksTo[3] = (float)(int8_t)((ee[62] & 0xFF00U) >> 8) / ksToScale;
 
-  // Compensation pixel (0x2439..0x243B = ee[57..59])
-  uint8_t alphaScaleExp = (uint8_t)(((ee[32] & 0xF000U) >> 12) + 30U);
-  float alphaScaleDiv   = powf(2.0f, (float)alphaScaleExp);
-  float cpAlphaScaleDiv = powf(2.0f, (float)(alphaScaleExp - 3U));
-
-  c->cpAlpha[0] = (float)(ee[57] & 0x03FFU) / cpAlphaScaleDiv;
-  int16_t cpRatio = signExtend((ee[57] & 0xFC00U) >> 10, 6);
-  c->cpAlpha[1] = c->cpAlpha[0] * (1.0f + (float)cpRatio / 128.0f);
-
+  uint8_t aExp = (uint8_t)(((ee[32] & 0xF000U) >> 12) + 30U);
+  float alphaScaleDiv = powf(2.0f, (float)aExp);
+  c->cpAlpha[0] = (float)(ee[57] & 0x03FFU) / powf(2.0f, (float)(aExp - 3U));
+  c->cpAlpha[1] = c->cpAlpha[0] * (1.0f + (float)signExtend((ee[57] & 0xFC00U) >> 10, 6) / 128.0f);
   c->cpOffset[0] = (float)signExtend(ee[58] & 0x03FFU, 10);
   c->cpOffset[1] = c->cpOffset[0] + (float)signExtend((ee[58] & 0xFC00U) >> 10, 6);
-
   c->cpKv  = (float)(int8_t)((ee[59] & 0xFF00U) >> 8) / kvScaleDiv;
   c->cpKta = (float)(int8_t)(ee[59] & 0x00FFU) / c->ktaScaleDiv;
 
-  // Offset & sensitivity scales (0x2410 = ee[16], 0x2411 = ee[17], 0x2420 = ee[32], 0x2421 = ee[33])
   float occRowMul = powf(2.0f, (float)((ee[16] & 0x0F00U) >> 8));
   float occColMul = powf(2.0f, (float)((ee[16] & 0x00F0U) >> 4));
   float occRemMul = powf(2.0f, (float)(ee[16] & 0x000FU));
@@ -338,34 +266,25 @@ static bool mlxExtractCal(const uint16_t *ee, MlxCal *c) {
   float accRemMul = powf(2.0f, (float)(ee[32] & 0x000FU));
   float alphaRef  = (float)ee[33];
 
-  int16_t ktaRemShift = (int16_t)(1U << ktaScale2);
-
   for (int row = 0; row < 24; ++row) {
     int16_t occRow = signExtend((ee[18 + (row / 4)] >> ((row % 4) * 4)) & 0x000FU, 4);
     int16_t accRow = signExtend((ee[34 + (row / 4)] >> ((row % 4) * 4)) & 0x000FU, 4);
-
     for (int col = 0; col < 32; ++col) {
       int idx = row * 32 + col;
       uint16_t pixEe = ee[64 + idx];
-
       int16_t occCol = signExtend((ee[24 + (col / 4)] >> ((col % 4) * 4)) & 0x000FU, 4);
       int16_t accCol = signExtend((ee[40 + (col / 4)] >> ((col % 4) * 4)) & 0x000FU, 4);
-
       int16_t pixOff   = signExtend((pixEe & 0xFC00U) >> 10, 6);
       int16_t pixAlpha = signExtend((pixEe & 0x03F0U) >> 4,  6);
       int16_t pixKta   = signExtend((pixEe & 0x000EU) >> 1,  3);
 
-      float off = occRef + occRow * occRowMul + occCol * occColMul + pixOff * occRemMul;
-      c->offset[idx] = (int16_t)off;
-
+      c->offset[idx] = (int16_t)(occRef + occRow * occRowMul + occCol * occColMul + pixOff * occRemMul);
       float aVal = (alphaRef + accRow * accRowMul + accCol * accColMul + pixAlpha * accRemMul) / alphaScaleDiv;
       c->alpha[idx] = (isfinite(aVal) && aVal > 1e-12f) ? aVal : 1e-7f;
-
       int rcIdx = ((col & 1) << 1) | (row & 1);
       c->kta[idx] = (int16_t)(ktaRC[rcIdx] + pixKta * ktaRemShift);
     }
   }
-
   c->valid = true;
   return true;
 }
@@ -373,57 +292,39 @@ static bool mlxExtractCal(const uint16_t *ee, MlxCal *c) {
 static bool mlxWaitAndReadSubpage(uint8_t *outSubpage) {
   uint16_t status = 0;
   bool gotReady = false;
-
-  for (int attempt = 0; attempt < 150; ++attempt) {
-    if (mlxReadWords(MLX_STATUS_REG, 1, &status) == 0) {
-      dbgStatus = status;
-      if (status != 0xFFFFU && (status & MLX_STATUS_DATA_READY)) {
-        gotReady = true;
-        break;
-      }
+  for (int attempt = 0; attempt < 80; ++attempt) {
+    if (mlxReadWords(MLX_STATUS_REG, 1, &status) == 0 && status != 0xFFFFU && (status & MLX_STATUS_DATA_READY)) {
+      gotReady = true;
+      break;
     }
-    delay(5);
+    delay(3);
   }
-
-  if (!gotReady) {
-    return false;
-  }
-
+  if (!gotReady) return false;
   *outSubpage = (uint8_t)(status & MLX_STATUS_SUBPAGE);
-
-  // Read RAM BEFORE clearing the Data Ready flag (Datasheet Fig. 7)
-  if (mlxReadWordsChunked(MLX_RAM_START, MLX_RAM_TOTAL_WORDS, ramBuf) != 0) {
-    return false;
-  }
-
-  uint16_t cleared = (uint16_t)(status & ~MLX_STATUS_DATA_READY);
-  mlxWriteWord(MLX_STATUS_REG, cleared);
+  if (mlxReadWordsChunked(MLX_RAM_START, MLX_RAM_TOTAL_WORDS, ramBuf) != 0) return false;
+  mlxWriteWord(MLX_STATUS_REG, (uint16_t)(status & ~MLX_STATUS_DATA_READY));
   return true;
 }
 
 static void mlxCalculateTo(const MlxCal *c, uint8_t subpage, float emissivity) {
   float resCorr = powf(2.0f, (float)c->resolutionEE) / powf(2.0f, (float)resolutionReg);
+  float vdd = (resCorr * (float)s16(auxData[42]) - c->vdd25) / c->kVdd + 3.3f;
+  float dV = vdd - 3.3f;
 
-  float vddRaw = (float)s16(auxData[42]); // 0x072A
-  float vdd    = (resCorr * vddRaw - c->vdd25) / c->kVdd + 3.3f;
-  float dV     = vdd - 3.3f;
-
-  float vBE   = (float)s16(auxData[0]);  // 0x0700
-  float vPTAT = (float)s16(auxData[32]); // 0x0720
+  float vBE = (float)s16(auxData[0]);
+  float vPTAT = (float)s16(auxData[32]);
   float vPTATart = (vPTAT / (vPTAT * c->alphaPTAT + vBE)) * 262144.0f;
   float ta = ((vPTATart / (1.0f + c->kvPTAT * dV) - c->vPTAT25) / c->ktPTAT) + 25.0f;
   float dTa = ta - 25.0f;
 
-  float gainRam = (float)s16(auxData[10]); // 0x070A
+  float gainRam = (float)s16(auxData[10]);
   if (fabsf(gainRam) < 1.0f) return;
   float kGain = c->gainEE / gainRam;
 
-  float cpRaw  = (float)s16(auxData[subpage == 0U ? 8U : 40U]); // 0x0708 or 0x0728
-  float cpOs   = cpRaw * kGain - c->cpOffset[subpage] * (1.0f + c->cpKta * dTa) * (1.0f + c->cpKv * dV);
+  float cpRaw = (float)s16(auxData[subpage == 0U ? 8U : 40U]);
+  float cpOs  = cpRaw * kGain - c->cpOffset[subpage] * (1.0f + c->cpKta * dTa) * (1.0f + c->cpKv * dV);
 
-  float tr   = ta - 8.0f;
-  float taK  = ta + 273.15f;
-  float trK  = tr + 273.15f;
+  float taK = ta + 273.15f, trK = (ta - 8.0f) + 273.15f;
   float taK4 = taK * taK * taK * taK;
   float trK4 = trK * trK * trK * trK;
   float ta_r = trK4 - (trK4 - taK4) / emissivity;
@@ -433,20 +334,12 @@ static void mlxCalculateTo(const MlxCal *c, uint8_t subpage, float emissivity) {
 
   for (int row = 0; row < 24; ++row) {
     for (int col = 0; col < 32; ++col) {
-      // Chess pattern: update only the pixels measured in this subpage
-      if (((row ^ col) & 1) != (int)subpage) {
-        continue;
-      }
-
+      if (((row ^ col) & 1) != (int)subpage) continue;
       int idx = row * 32 + col;
       int rcIdx = ((col & 1) << 1) | (row & 1);
-      float kta = (float)c->kta[idx] / c->ktaScaleDiv;
-      float kv  = c->kv[rcIdx];
-
       float irData = (float)s16(rawFrame[idx]) * kGain;
-      irData -= (float)c->offset[idx] * (1.0f + kta * dTa) * (1.0f + kv * dV);
-      irData /= emissivity;
-      irData -= c->tGC * cpOs;
+      irData -= (float)c->offset[idx] * (1.0f + ((float)c->kta[idx] / c->ktaScaleDiv) * dTa) * (1.0f + c->kv[rcIdx] * dV);
+      irData = irData / emissivity - c->tGC * cpOs;
 
       float alphaComp = (c->alpha[idx] - c->tGC * c->cpAlpha[subpage]) * (1.0f + c->ksTa * dTa);
       if (alphaComp <= 1e-12f) continue;
@@ -454,7 +347,6 @@ static void mlxCalculateTo(const MlxCal *c, uint8_t subpage, float emissivity) {
       float a3 = alphaComp * alphaComp * alphaComp;
       float sxArg = a3 * irData + a3 * alphaComp * ta_r;
       float sx = (sxArg > 0.0f) ? (ksTo2 * sqrtf(sqrtf(sxArg))) : 0.0f;
-
       float denom = alphaComp * ksTo2Factor + sx;
       if (fabsf(denom) < 1e-12f) continue;
 
@@ -464,87 +356,216 @@ static void mlxCalculateTo(const MlxCal *c, uint8_t subpage, float emissivity) {
   }
 }
 
+// ---------- XT25F128B SPI Flash Driver ----------
+static void flashSelect(bool sel) { digitalWrite(FLASH_CS, sel ? LOW : HIGH); }
+
+static void flashWaitBusy(void) {
+  flashSelect(true);
+  SPI.transfer(0x05);
+  while (SPI.transfer(0x00) & 0x01) {}
+  flashSelect(false);
+}
+
+static void flashWriteEnable(void) {
+  flashSelect(true);
+  SPI.transfer(0x06);
+  flashSelect(false);
+}
+
+static void flashReadId(void) {
+  flashSelect(true);
+  SPI.transfer(0x9F);
+  dbgFlashId[0] = SPI.transfer(0x00);
+  dbgFlashId[1] = SPI.transfer(0x00);
+  dbgFlashId[2] = SPI.transfer(0x00);
+  flashSelect(false);
+}
+
+// Non-static so usb_msc.h can call it
+void flashRead(uint32_t addr, uint8_t *buf, uint32_t len) {
+  flashWaitBusy();
+  flashSelect(true);
+  SPI.transfer(0x03);
+  SPI.transfer((addr >> 16) & 0xFF);
+  SPI.transfer((addr >> 8) & 0xFF);
+  SPI.transfer(addr & 0xFF);
+  for (uint32_t i = 0; i < len; ++i) buf[i] = SPI.transfer(0x00);
+  flashSelect(false);
+}
+
+static void flashEraseSector(uint32_t addr) {
+  flashWaitBusy();
+  flashWriteEnable();
+  flashSelect(true);
+  SPI.transfer(0x20);
+  SPI.transfer((addr >> 16) & 0xFF);
+  SPI.transfer((addr >> 8) & 0xFF);
+  SPI.transfer(addr & 0xFF);
+  flashSelect(false);
+  flashWaitBusy();
+}
+
+static void flashProgramPage(uint32_t addr, const uint8_t *buf, uint32_t len) {
+  flashWaitBusy();
+  flashWriteEnable();
+  flashSelect(true);
+  SPI.transfer(0x02);
+  SPI.transfer((addr >> 16) & 0xFF);
+  SPI.transfer((addr >> 8) & 0xFF);
+  SPI.transfer(addr & 0xFF);
+  for (uint32_t i = 0; i < len; ++i) SPI.transfer(buf[i]);
+  flashSelect(false);
+  flashWaitBusy();
+}
+
+// ---------- LCD Helpers ----------
 static inline void writeBus(uint16_t val) {
-  GPIOB->ODR  = val;
-  GPIOC->BRR  = (1U << 15);
+  GPIOB->ODR = val;
+  GPIOC->BRR = (1U << 15);
   GPIOC->BSRR = (1U << 15);
 }
-
-static void writeCmd(uint8_t cmd) {
-  GPIOA->BRR = (1U << 2);
-  writeBus(cmd);
-}
-
-static void writeData(uint16_t data) {
-  GPIOA->BSRR = (1U << 2);
-  writeBus(data);
-}
+static void writeCmd(uint8_t cmd)   { GPIOA->BRR = (1U << 2); writeBus(cmd); }
+static void writeData(uint16_t dat) { GPIOA->BSRR = (1U << 2); writeBus(dat); }
 
 static void setWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) {
-  writeCmd(0x2A);
-  writeData(x0 >> 8); writeData(x0 & 0xFFU);
-  writeData(x1 >> 8); writeData(x1 & 0xFFU);
-
-  writeCmd(0x2B);
-  writeData(y0 >> 8); writeData(y0 & 0xFFU);
-  writeData(y1 >> 8); writeData(y1 & 0xFFU);
-
+  writeCmd(0x2A); writeData(x0 >> 8); writeData(x0 & 0xFFU); writeData(x1 >> 8); writeData(x1 & 0xFFU);
+  writeCmd(0x2B); writeData(y0 >> 8); writeData(y0 & 0xFFU); writeData(y1 >> 8); writeData(y1 & 0xFFU);
   writeCmd(0x2C);
 }
 
-static void fillScreen(uint16_t color) {
-  restoreLcdBusPins();
-  GPIOA->BRR = (1U << 3); // LCD_CS LOW
-  setWindow(0, 0, 239, 319);
-  GPIOA->BSRR = (1U << 2);
-  GPIOB->ODR  = color;
-  for (uint32_t i = 0; i < 240UL * 320UL; ++i) {
-    GPIOC->BRR  = (1U << 15);
-    GPIOC->BSRR = (1U << 15);
-  }
-  GPIOA->BSRR = (1U << 3); // LCD_CS HIGH
-}
-
-static void fillRectFast(uint16_t x0, uint16_t y0, uint16_t w, uint16_t h, uint16_t color) {
+static void fillRect(uint16_t x0, uint16_t y0, uint16_t w, uint16_t h, uint16_t color) {
+  GPIOA->BRR = (1U << 3);
   setWindow(x0, y0, x0 + w - 1U, y0 + h - 1U);
   GPIOA->BSRR = (1U << 2);
-  GPIOB->ODR  = color;
-  uint32_t count = (uint32_t)w * (uint32_t)h;
-  for (uint32_t i = 0; i < count; ++i) {
-    GPIOC->BRR  = (1U << 15);
-    GPIOC->BSRR = (1U << 15);
+  GPIOB->ODR = color;
+  uint32_t n = (uint32_t)w * (uint32_t)h;
+  for (uint32_t i = 0; i < n; ++i) { GPIOC->BRR = (1U << 15); GPIOC->BSRR = (1U << 15); }
+  GPIOA->BSRR = (1U << 3);
+}
+
+static void drawChar(uint16_t x, uint16_t y, char ch, uint16_t fg, uint16_t bg) {
+  const uint8_t *glyph = font5x7[fontIndex(ch)];
+  GPIOA->BRR = (1U << 3);
+  setWindow(x, y, x + 5U, y + 6U);
+  GPIOA->BSRR = (1U << 2);
+  for (uint8_t row = 0; row < 7U; ++row) {
+    for (uint8_t col = 0; col < 6U; ++col) {
+      bool on = (col < 5U) && ((glyph[col] >> row) & 1U);
+      writeBus(on ? fg : bg);
+    }
   }
+  GPIOA->BSRR = (1U << 3);
+}
+
+static void drawText(uint16_t x, uint16_t y, const char *s, uint16_t fg, uint16_t bg) {
+  while (*s) { drawChar(x, y, *s++, fg, bg); x += 6U; }
+}
+
+static void drawCrosshair(uint16_t cx, uint16_t cy, uint16_t color) {
+  fillRect(cx - 4U, cy, 9U, 1U, color);
+  fillRect(cx, cy - 4U, 1U, 9U, color);
 }
 
 static uint16_t heatToRgb565(uint8_t v) {
   uint8_t r = 0, g = 0, b = 0;
-  if (v < 64) {
-    r = 0;
-    g = (uint8_t)(v * 4);
-    b = 255;
-  } else if (v < 128) {
-    r = 0;
-    g = 255;
-    b = (uint8_t)((127 - v) * 4);
-  } else if (v < 192) {
-    r = (uint8_t)((v - 128) * 4);
-    g = 255;
-    b = 0;
-  } else {
-    r = 255;
-    g = (uint8_t)((255 - v) * 4);
-    b = 0;
-  }
+  if (v < 64)       { r = 0; g = (uint8_t)(v * 4); b = 255; }
+  else if (v < 128) { r = 0; g = 255; b = (uint8_t)((127 - v) * 4); }
+  else if (v < 192) { r = (uint8_t)((v - 128) * 4); g = 255; b = 0; }
+  else              { r = 255; g = (uint8_t)((255 - v) * 4); b = 0; }
   return (uint16_t)(((r & 0xF8U) << 8) | ((g & 0xFCU) << 3) | (b >> 3));
+}
+
+// ---------- Bilinear Interpolation & Save BMP ----------
+static float sampleBilinear(float fx, float fy) {
+  int x0 = (int)fx, y0 = (int)fy;
+  int x1 = (x0 < 31) ? x0 + 1 : 31;
+  int y1 = (y0 < 23) ? y0 + 1 : 23;
+  float dx = fx - (float)x0, dy = fy - (float)y0;
+  float v00 = toGrid[y0 * 32 + x0], v10 = toGrid[y0 * 32 + x1];
+  float v01 = toGrid[y1 * 32 + x0], v11 = toGrid[y1 * 32 + x1];
+  return (v00 * (1.0f - dx) + v10 * dx) * (1.0f - dy) + (v01 * (1.0f - dx) + v11 * dx) * dy;
+}
+
+static void saveBmpToFlash(float minT, float span) {
+  uint32_t baseAddr = IMG_DATA_OFFSET + (uint32_t)nextImgSlot * IMG_SLOT_SIZE;
+  if (baseAddr + IMG_SLOT_SIZE > (16UL * 1024UL * 1024UL)) {
+    nextImgSlot = 0;
+    baseAddr = IMG_DATA_OFFSET;
+  }
+  for (uint32_t off = 0; off < IMG_SLOT_SIZE; off += FLASH_SECTOR_SIZE) {
+    flashEraseSector(baseAddr + off);
+  }
+
+  // 64x48 24-bit BMP header (54 bytes)
+  uint8_t page[256];
+  memset(page, 0, sizeof(page));
+  uint32_t fileSize = 54U + 64U * 48U * 3U;
+  page[0] = 'B'; page[1] = 'M';
+  memcpy(&page[2], &fileSize, 4);
+  page[10] = 54; page[14] = 40;
+  page[18] = 64; page[22] = 48;
+  page[26] = 1;  page[28] = 24;
+
+  uint32_t writeAddr = baseAddr;
+  uint32_t pIdx = 54;
+  for (int y = 47; y >= 0; --y) {
+    float fy = (float)y * 23.0f / 47.0f;
+    for (int x = 0; x < 64; ++x) {
+      float fx = (float)x * 31.0f / 63.0f;
+      float norm = (sampleBilinear(fx, fy) - minT) / span;
+      if (norm < 0.0f) norm = 0.0f;
+      if (norm > 1.0f) norm = 1.0f;
+      uint16_t c565 = heatToRgb565((uint8_t)(norm * 255.0f));
+      uint8_t bgr[3] = {
+        (uint8_t)((c565 & 0x1F) << 3),
+        (uint8_t)((c565 >> 3) & 0xFC),
+        (uint8_t)((c565 >> 8) & 0xF8)
+      };
+      for (int k = 0; k < 3; ++k) {
+        page[pIdx++] = bgr[k];
+        if (pIdx == 256U) {
+          flashProgramPage(writeAddr, page, 256U);
+          writeAddr += 256U;
+          pIdx = 0;
+        }
+      }
+    }
+  }
+  if (pIdx > 0) flashProgramPage(writeAddr, page, pIdx);
+  nextImgSlot++;
+}
+
+static uint8_t readButtons(void) {
+  uint16_t v = (uint16_t)analogRead(PIN_BTN_ADC);
+  dbgBtnAdc = v;
+  if (v >= BTN_NONE_MIN) return 0;
+  if (v <= BTN1_MAX)     return 1;
+  if (v <= BTN2_MAX)     return 2;
+  return 0;
+}
+
+static void drawGradientBar(void) {
+  GPIOA->BRR = (1U << 3);
+  setWindow(8, 220, 231, 235);
+  GPIOA->BSRR = (1U << 2);
+  for (uint16_t y = 0; y < 16U; ++y) {
+    for (uint16_t x = 0; x < 224U; ++x) {
+      writeBus(heatToRgb565((uint8_t)((x * 255U) / 223U)));
+    }
+  }
+  GPIOA->BSRR = (1U << 3);
 }
 
 void setup() {
   __HAL_RCC_AFIO_CLK_ENABLE();
   __HAL_AFIO_REMAP_SWJ_NOJTAG();
-
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
   __HAL_RCC_GPIOC_CLK_ENABLE();
+
+  analogReadResolution(12);
+  pinMode(PIN_BAT_ADC, INPUT_ANALOG);
+  pinMode(PIN_BTN_ADC, INPUT_ANALOG);
 
   pinMode(LCD_CS, OUTPUT);  digitalWrite(LCD_CS, HIGH);
   pinMode(LCD_RS, OUTPUT);  digitalWrite(LCD_RS, HIGH);
@@ -552,103 +573,128 @@ void setup() {
   pinMode(LCD_RD, OUTPUT);  digitalWrite(LCD_RD, HIGH);
   pinMode(LCD_RST, OUTPUT); digitalWrite(LCD_RST, HIGH);
   pinMode(LCD_BL, OUTPUT);  digitalWrite(LCD_BL, HIGH);
-
-  restoreLcdBusPins();
+  GPIOB->CRL = 0x33333333;
+  GPIOB->CRH = 0x33333333;
 
   digitalWrite(LCD_RST, LOW);  delay(50);
   digitalWrite(LCD_RST, HIGH); delay(120);
 
-  GPIOA->BRR = (1U << 3); // LCD_CS LOW
+  GPIOA->BRR = (1U << 3);
   writeCmd(0x11); delay(120);
-  writeCmd(0x36); writeData(0x00);
+  writeCmd(0x36); writeData(0xC0); // 180-degree rotation
   writeCmd(0x3A); writeData(0x55);
   writeCmd(0x29); delay(20);
-  GPIOA->BSRR = (1U << 3); // LCD_CS HIGH
+  GPIOA->BSRR = (1U << 3);
 
-  delay(100);
+  fillRect(0, 0, 240, 320, 0x0000);
+
+  // Init SPI1 for XT25F128B
+  pinMode(FLASH_CS, OUTPUT);
+  digitalWrite(FLASH_CS, HIGH);
+  SPI.begin();
+  flashReadId();
 
   if (!i2cProbeMlx33()) {
-    fillScreen(0xF800); // Red = no ACK at 0x33
+    drawText(10, 10, "ERR I2C", 0xF800, 0x0000);
+    return;
+  }
+  if (mlxReadWordsChunked(MLX_EE_START, MLX_EE_WORDS, ramBuf) != 0 || !mlxExtractCal(ramBuf, &mlxCal)) {
+    drawText(10, 10, "ERR EE", 0xFFE0, 0x0000);
     return;
   }
 
-  fillScreen(0x07E0); // Green = 0x33 ACKed
-
-  // Reuse ramBuf (832 words) for the one-time EEPROM read to save 1.6 KB SRAM
-  if (mlxReadWordsChunked(MLX_EE_START, MLX_EE_WORDS, ramBuf) != 0) {
-    fillScreen(0x001F); // Blue = I2C NACK during EEPROM read
-    return;
-  }
-  if (!mlxExtractCal(ramBuf, &mlxCal)) {
-    fillScreen(0xFFE0); // Yellow = EEPROM read ACKed, but calibration data invalid
-    return;
-  }
-
+  // Configure 8 Hz refresh rate (0x4 << 7) + Chess pattern (Bit 12 = 1)
   uint16_t ctrl1 = 0;
   if (mlxReadWords(MLX_CTRL1_REG, 1, &ctrl1) == 0) {
-    dbgCtrl1 = ctrl1;
-    // Bit 12 = 1 (Chess mode), bits 9:7 = 0b011 (4 Hz), bit 3 = 0 (toggle), bit 2 = 0 (no hold), bit 0 = 1 (subpages)
-    ctrl1 = (uint16_t)(ctrl1 & ~((0x7U << 7) | (1U << 3) | (1U << 2)));
-    ctrl1 = (uint16_t)(ctrl1 | (1U << 12) | (0x3U << 7) | (1U << 0));
+    ctrl1 = (uint16_t)((ctrl1 & ~((0x7U << 7) | (1U << 3) | (1U << 2))) | (1U << 12) | (0x4U << 7) | (1U << 0));
     resolutionReg = (uint8_t)((ctrl1 & 0x0C00U) >> 10);
     mlxWriteWord(MLX_CTRL1_REG, ctrl1);
-    dbgCtrl1 = ctrl1;
   }
 
-  for (int i = 0; i < 768; ++i) {
-    toGrid[i] = 25.0f;
-  }
-
-  // Wait for first valid subpage after POR/config change
-  delay(600);
-  fillScreen(0x0000);
+  for (int i = 0; i < 768; ++i) toGrid[i] = 25.0f;
+  delay(300);
+  drawGradientBar();
   mlxReady = true;
 }
 
 void loop() {
+  uint8_t btn = readButtons();
+  if (btn == 2) {
+    delay(250);
+    usbMode = !usbMode;
+    fillRect(0, 0, 240, 320, 0x0000);
+    if (usbMode) {
+      drawText(60, 140, "USB MSC MODE", 0x07E0, 0x0000);
+      usbMscStart(nextImgSlot);
+    } else {
+      usbMscStop();
+      drawGradientBar();
+    }
+    return;
+  }
+
+  if (usbMode) {
+    delay(20);
+    return;
+  }
   if (!mlxReady) {
-    delay(500);
+    delay(200);
     return;
   }
 
   uint8_t subpage = 0;
   if (!mlxWaitAndReadSubpage(&subpage)) {
+    drawText(180, 290, "ERR", 0xF800, 0x0000);
     return;
   }
-
   mlxCalculateTo(&mlxCal, subpage, 0.95f);
 
-  float minT = 1000.0f;
-  float maxT = -1000.0f;
+  float minT = 1000.0f, maxT = -1000.0f;
+  int minIdx = 0, maxIdx = 0;
   for (int i = 0; i < 768; ++i) {
-    if (toGrid[i] < minT) minT = toGrid[i];
-    if (toGrid[i] > maxT) maxT = toGrid[i];
+    if (toGrid[i] < minT) { minT = toGrid[i]; minIdx = i; }
+    if (toGrid[i] > maxT) { maxT = toGrid[i]; maxIdx = i; }
   }
-
-  // Keep a minimum 4 C span so uniform scenes don't amplify noise
+  float dispMin = minT;
   float span = maxT - minT;
   if (span < 4.0f) {
-    float mid = 0.5f * (minT + maxT);
-    minT = mid - 2.0f;
+    dispMin = 0.5f * (minT + maxT) - 2.0f;
     span = 4.0f;
   }
 
-  const uint16_t cellW = 7U;
-  const uint16_t cellH = 13U;
-  const uint16_t offsetX = 8U;
-  const uint16_t offsetY = 4U;
-
-  GPIOA->BRR = (1U << 3); // LCD_CS LOW
-
-  for (uint16_t row = 0; row < 24U; ++row) {
-    for (uint16_t col = 0; col < 32U; ++col) {
-      float norm = (toGrid[row * 32U + col] - minT) / span;
+  // Render smooth 224x168 thermal image via bilinear interpolation
+  const uint16_t imgX = 8, imgY = 36, imgW = 224, imgH = 168;
+  GPIOA->BRR = (1U << 3);
+  setWindow(imgX, imgY, imgX + imgW - 1U, imgY + imgH - 1U);
+  GPIOA->BSRR = (1U << 2);
+  for (uint16_t y = 0; y < imgH; ++y) {
+    float fy = (float)y * 23.0f / (float)(imgH - 1U);
+    for (uint16_t x = 0; x < imgW; ++x) {
+      float fx = (float)x * 31.0f / (float)(imgW - 1U);
+      float norm = (sampleBilinear(fx, fy) - dispMin) / span;
       if (norm < 0.0f) norm = 0.0f;
       if (norm > 1.0f) norm = 1.0f;
-      uint16_t color = heatToRgb565((uint8_t)(norm * 255.0f));
-      fillRectFast(offsetX + col * cellW, offsetY + row * cellH, cellW, cellH, color);
+      writeBus(heatToRgb565((uint8_t)(norm * 255.0f)));
     }
   }
+  GPIOA->BSRR = (1U << 3);
 
-  GPIOA->BSRR = (1U << 3); // LCD_CS HIGH
+  // Hot spot (Red), Cold spot (Blue), Center (White)
+  drawCrosshair(imgX + (maxIdx % 32) * 7U + 3U, imgY + (maxIdx / 32) * 7U + 3U, 0xF800);
+  drawCrosshair(imgX + (minIdx % 32) * 7U + 3U, imgY + (minIdx / 32) * 7U + 3U, 0x001F);
+  drawCrosshair(imgX + imgW / 2U, imgY + imgH / 2U, 0xFFFF);
+
+  // HUD readouts
+  char buf[24];
+  int minI = (int)roundf(minT), maxI = (int)roundf(maxT), ctrI = (int)roundf(toGrid[12 * 32 + 16]);
+  snprintf(buf, sizeof(buf), "MIN %dC  ", minI); drawText(8,   244, buf, 0x07FF, 0x0000);
+  snprintf(buf, sizeof(buf), "MAX %dC  ", maxI); drawText(140, 244, buf, 0xF800, 0x0000);
+  snprintf(buf, sizeof(buf), "CTR %dC  ", ctrI); drawText(8,   12,  buf, 0xFFFF, 0x0000);
+
+  if (btn == 1) {
+    drawText(150, 12, "SAVE...", 0x07E0, 0x0000);
+    saveBmpToFlash(dispMin, span);
+    drawText(150, 12, "OK     ", 0x07E0, 0x0000);
+    delay(250);
+  }
 }
