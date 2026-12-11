@@ -28,10 +28,10 @@
 // XT25F128B SPI1 Flash
 #define FLASH_CS PA4
 
-// Active-LOW buttons on PA0 (USB MSC) and PA1 (Save BMP)
-#define PIN_BTN_USB    PA0
-#define PIN_BTN_SAVE   PA1
-#define BTN_LOW_THRESH 2000U
+// Both user buttons share the PA1 resistor ladder (PA0 is battery sense)
+#define PIN_BTN_LADDER PA1
+#define BTN_USB_MIN_DROP 150
+#define BTN_SAVE_MAX     1500U
 
 // MLX90640 constants & full temperature spec
 #define MLX_EE_START          0x2400U
@@ -79,14 +79,16 @@ static bool usbMode = false;
 static uint16_t nextImgSlot = 0;
 static uint8_t lastSubpage = 2U;
 
-// Latched button events
-static uint16_t usbIdleAdc = 4095U;
+// Button state & debounce counters
+static uint16_t ladderIdleAdc = 4095U;
 static bool usbBtnLatched  = false;
 static bool saveBtnLatched = false;
-static bool prevUsbDown    = false;
-static bool prevSaveDown   = false;
+static uint8_t prevBtnCode   = 0U;
+static uint8_t btnDebCount   = 0U;
+static uint8_t latchedCode   = 0U;
 
-static volatile uint8_t dbgFlashId[3] = {0, 0, 0};
+static volatile uint8_t  dbgFlashId[3] = {0, 0, 0};
+static volatile uint16_t dbgLadderAdc = 0U;
 
 // ---------- Direct-Register ADC1 ----------
 static void adcInitRaw(void) {
@@ -102,7 +104,7 @@ static void adcInitRaw(void) {
 }
 
 static uint16_t adcReadCh(uint8_t ch) {
-  ADC1->SMPR2 = (7U << (ch * 3U)); // 239.5-cycle sample time for resistor dividers
+  ADC1->SMPR2 = (7U << (ch * 3U));
   ADC1->SQR1 = 0;
   ADC1->SQR3 = ch;
   ADC1->SR &= ~ADC_SR_EOC;
@@ -111,15 +113,32 @@ static uint16_t adcReadCh(uint8_t ch) {
   return (uint16_t)ADC1->DR;
 }
 
+static uint8_t decodeLadderBtn(uint16_t v) {
+  if (v <= BTN_SAVE_MAX) return 1U; // Save BMP button
+  if (((int)ladderIdleAdc - (int)v) > BTN_USB_MIN_DROP) return 2U; // USB MSC toggle button
+  return 0U;
+}
+
 static void pollButtons(void) {
-  uint16_t vUsb  = adcReadCh(0);
-  uint16_t vSave = adcReadCh(1);
-  bool usbDown  = ((int)usbIdleAdc - (int)vUsb) > 300;
-  bool saveDown = (vSave < BTN_LOW_THRESH);
-  if (usbDown  && !prevUsbDown)  usbBtnLatched  = true;
-  if (saveDown && !prevSaveDown) saveBtnLatched = true;
-  prevUsbDown  = usbDown;
-  prevSaveDown = saveDown;
+  uint16_t v = adcReadCh(1);
+  dbgLadderAdc = v;
+  uint8_t code = decodeLadderBtn(v);
+
+  if (code != 0U && code == prevBtnCode) {
+    if (btnDebCount < 3U) btnDebCount++;
+  } else {
+    btnDebCount = 1U;
+  }
+  prevBtnCode = code;
+
+  if (code != 0U && btnDebCount >= 2U && latchedCode != code) {
+    latchedCode = code;
+    if (code == 2U) usbBtnLatched  = true;
+    if (code == 1U) saveBtnLatched = true;
+  } else if (code == 0U) {
+    latchedCode = 0U;
+    btnDebCount = 0U;
+  }
 }
 
 // ---------- Fast IEEE-754 sqrtf ----------
@@ -353,7 +372,7 @@ static bool mlxWaitAndReadSubpage(uint8_t *outSubpage) {
   uint16_t status = 0;
   bool gotReady = false;
   for (int attempt = 0; attempt < 200; ++attempt) {
-    pollButtons(); // catch short presses immediately while waiting
+    pollButtons();
     if (usbBtnLatched) return false;
     if (mlxReadWords(MLX_STATUS_REG, 1, &status) == 0 && status != 0xFFFFU && (status & MLX_STATUS_DATA_READY)) {
       gotReady = true;
@@ -629,11 +648,10 @@ void setup() {
   __HAL_RCC_GPIOB_CLK_ENABLE();
   __HAL_RCC_GPIOC_CLK_ENABLE();
 
-  pinMode(PIN_BTN_USB,  INPUT_ANALOG);
-  pinMode(PIN_BTN_SAVE, INPUT_ANALOG);
+  pinMode(PIN_BTN_LADDER, INPUT_ANALOG);
   adcInitRaw();
   delay(20);
-  usbIdleAdc = adcReadCh(0);
+  ladderIdleAdc = adcReadCh(1);
 
   pinMode(LCD_CS, OUTPUT);  digitalWrite(LCD_CS, HIGH);
   pinMode(LCD_RS, OUTPUT);  digitalWrite(LCD_RS, HIGH);
@@ -675,11 +693,11 @@ void setup() {
     return;
   }
 
-  // Explicitly set 0x800D: Chess mode (Bit 12=1), 18-bit (11:10=10), 8 Hz (9:7=100), subpages (Bit 0=1)
+  // Chess mode (Bit 12=1), 18-bit (11:10=10), 4 Hz (9:7=011), subpages (Bit 0=1)
   mlxWriteWord(MLX_CTRL1_REG, 0x1981U);
   resolutionReg = 2U;
 
-  // Fast asymmetric I2C for RAM reads (~45 ms per 832-word frame)
+  // Fast asymmetric I2C for RAM reads
   i2cHighCycles = 18U;
   i2cLowCycles  = 4U;
 
@@ -694,6 +712,7 @@ void loop() {
 
   if (usbBtnLatched) {
     usbBtnLatched = false;
+    btnDebCount = 0U;
     usbMode = !usbMode;
     fillRect(0, 0, LCD_W, LCD_H, 0x0000);
     if (usbMode) {
@@ -718,11 +737,13 @@ void loop() {
 
   uint8_t subpage = 0;
   if (!mlxWaitAndReadSubpage(&subpage)) {
+    pollButtons();
     if (!usbBtnLatched) drawText(270, 224, "ERR", 0xF800, 0x0000);
     return;
   }
 
   mlxCalculateTo(&mlxCal, subpage, 0.95f);
+  pollButtons();
 
   float minT = MLX_TEMP_MAX, maxT = MLX_TEMP_MIN;
   int minIdx = 0, maxIdx = 0;
@@ -775,6 +796,7 @@ void loop() {
         }
       }
     }
+    pollButtons();
   }
   GPIOA->BSRR = (1U << 3);
 
@@ -783,19 +805,21 @@ void loop() {
   drawCrosshair((int)imgX + (31 - (minIdx % 32)) * 8 + 4, (int)imgY + (minIdx / 32) * 8 + 4, 0xF81F);
   drawCrosshair((int)imgX + 128, (int)imgY + 96, 0xFFFF);
 
-  // Landscape HUD
+  // Landscape HUD with live PA1 ladder reading ("A1:xxxx")
   char buf[32];
   int minI = (int)roundf(minT), maxI = (int)roundf(maxT), ctrI = (int)roundf(toGrid[12 * 32 + 16]);
   snprintf(buf, sizeof(buf), "CTR:%dC  ", ctrI); drawText(4, 8, buf, 0xFFFF, 0x0000);
-  snprintf(buf, sizeof(buf), "IMG:%u  ", (unsigned)nextImgSlot); drawText(240, 8, buf, 0x07E0, 0x0000);
+  snprintf(buf, sizeof(buf), "A1:%4u IMG:%u ", (unsigned)dbgLadderAdc, (unsigned)nextImgSlot);
+  drawText(110, 8, buf, 0x07E0, 0x0000);
   snprintf(buf, sizeof(buf), "%3dC", maxI); drawText(290, 24,  buf, 0xF800, 0x0000);
   snprintf(buf, sizeof(buf), "%3dC", minI); drawText(290, 208, buf, 0xF81F, 0x0000);
   snprintf(buf, sizeof(buf), "MIN:%dC  MAX:%dC   ", minI, maxI); drawText(4, 224, buf, 0xFFFF, 0x0000);
 
   if (saveBtnLatched) {
     saveBtnLatched = false;
-    drawText(150, 8, "SAVE", 0x07E0, 0x0000);
+    btnDebCount = 0U;
+    drawText(240, 224, "SAVE", 0x07E0, 0x0000);
     saveBmpToFlash(minFixed, spanFixed);
-    drawText(150, 8, "OK  ", 0x07E0, 0x0000);
+    drawText(240, 224, "OK  ", 0x07E0, 0x0000);
   }
 }
