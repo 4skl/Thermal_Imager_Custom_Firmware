@@ -299,6 +299,7 @@ static void usbMscStart(uint16_t imageCount) {
   delay(50);
   pinMode(PA12, INPUT);
 
+  RCC->CFGR &= ~RCC_CFGR_USBPRE; // 72 MHz / 1.5 = 48 MHz USB clock
   __HAL_RCC_USB_CLK_ENABLE();
   hpcd.Instance = USB;
   hpcd.Init.dev_endpoints = 8;
@@ -308,10 +309,10 @@ static void usbMscStart(uint16_t imageCount) {
   hpcd.Init.low_power_enable = DISABLE;
   HAL_PCD_Init(&hpcd);
 
-  HAL_PCDEx_PMAConfig(&hpcd, 0x00, PCD_SNG_BUF, 0x18);
-  HAL_PCDEx_PMAConfig(&hpcd, 0x80, PCD_SNG_BUF, 0x58);
-  HAL_PCDEx_PMAConfig(&hpcd, 0x81, PCD_SNG_BUF, 0x98);
-  HAL_PCDEx_PMAConfig(&hpcd, 0x01, PCD_SNG_BUF, 0xD8);
+  HAL_PCDEx_PMAConfig(&hpcd, 0x00, PCD_SNG_BUF, 0x40);
+  HAL_PCDEx_PMAConfig(&hpcd, 0x80, PCD_SNG_BUF, 0x80);
+  HAL_PCDEx_PMAConfig(&hpcd, 0x81, PCD_SNG_BUF, 0xC0);
+  HAL_PCDEx_PMAConfig(&hpcd, 0x01, PCD_SNG_BUF, 0x100);
 
   HAL_NVIC_SetPriority(USB_LP_CAN1_RX0_IRQn, 1, 0);
   HAL_NVIC_EnableIRQ(USB_LP_CAN1_RX0_IRQn);
