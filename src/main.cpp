@@ -90,6 +90,34 @@ static uint8_t latchedCode   = 0U;
 static volatile uint8_t  dbgFlashId[3] = {0, 0, 0};
 static volatile uint16_t dbgLadderAdc = 0U;
 
+// ---------- HSE 8 MHz -> PLL x9 = 72 MHz SYSCLK, 48 MHz USB Clock ----------
+extern "C" void SystemClock_Config(void) {
+  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+  RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
+
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+  RCC_OscInitStruct.HSEState = RCC_HSE_ON;
+  RCC_OscInitStruct.HSEPredivValue = RCC_HSE_PREDIV_DIV1;
+  RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+  RCC_OscInitStruct.PLL.PLLMUL = RCC_PLL_MUL9; // 8 MHz * 9 = 72 MHz (use MUL6 for 12 MHz crystal)
+  HAL_RCC_OscConfig(&RCC_OscInitStruct);
+
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK
+                              | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+  RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
+  RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+  HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2);
+
+  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_USB;
+  PeriphClkInit.UsbClockSelection = RCC_USBCLKSOURCE_PLL_DIV1_5; // 72 / 1.5 = 48 MHz
+  HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit);
+}
+
 // ---------- Direct-Register ADC1 ----------
 static void adcInitRaw(void) {
   RCC->CFGR = (RCC->CFGR & ~RCC_CFGR_ADCPRE) | RCC_CFGR_ADCPRE_DIV6;
@@ -447,36 +475,45 @@ static void mlxCalculateTo(const MlxCal *c, uint8_t subpage, float emissivity) {
 // ---------- XT25F128B SPI Flash Driver ----------
 static void flashSelect(bool sel) { digitalWrite(FLASH_CS, sel ? LOW : HIGH); }
 
+static inline uint8_t spi1TxRx(uint8_t data) {
+  while (!(SPI1->SR & SPI_SR_TXE)) {}
+  *(__IO uint8_t *)&SPI1->DR = data;
+  while (!(SPI1->SR & SPI_SR_RXNE)) {}
+  return *(__IO uint8_t *)&SPI1->DR;
+}
+
 static void flashWaitBusy(void) {
   flashSelect(true);
-  SPI.transfer(0x05);
-  while (SPI.transfer(0x00) & 0x01) {}
+  spi1TxRx(0x05);
+  while (spi1TxRx(0x00) & 0x01) {}
   flashSelect(false);
 }
 
 static void flashWriteEnable(void) {
   flashSelect(true);
-  SPI.transfer(0x06);
+  spi1TxRx(0x06);
   flashSelect(false);
 }
 
 static void flashReadId(void) {
   flashSelect(true);
-  SPI.transfer(0x9F);
-  dbgFlashId[0] = SPI.transfer(0x00);
-  dbgFlashId[1] = SPI.transfer(0x00);
-  dbgFlashId[2] = SPI.transfer(0x00);
+  spi1TxRx(0x9F);
+  dbgFlashId[0] = spi1TxRx(0x00);
+  dbgFlashId[1] = spi1TxRx(0x00);
+  dbgFlashId[2] = spi1TxRx(0x00);
   flashSelect(false);
 }
 
 void flashRead(uint32_t addr, uint8_t *buf, uint32_t len) {
   flashWaitBusy();
   flashSelect(true);
-  SPI.transfer(0x03);
-  SPI.transfer((addr >> 16) & 0xFF);
-  SPI.transfer((addr >> 8) & 0xFF);
-  SPI.transfer(addr & 0xFF);
-  for (uint32_t i = 0; i < len; ++i) buf[i] = SPI.transfer(0x00);
+  spi1TxRx(0x03);
+  spi1TxRx((addr >> 16) & 0xFF);
+  spi1TxRx((addr >> 8) & 0xFF);
+  spi1TxRx(addr & 0xFF);
+  for (uint32_t i = 0; i < len; ++i) {
+    buf[i] = spi1TxRx(0x00);
+  }
   flashSelect(false);
 }
 
@@ -484,10 +521,10 @@ static void flashEraseSector(uint32_t addr) {
   flashWaitBusy();
   flashWriteEnable();
   flashSelect(true);
-  SPI.transfer(0x20);
-  SPI.transfer((addr >> 16) & 0xFF);
-  SPI.transfer((addr >> 8) & 0xFF);
-  SPI.transfer(addr & 0xFF);
+  spi1TxRx(0x20);
+  spi1TxRx((addr >> 16) & 0xFF);
+  spi1TxRx((addr >> 8) & 0xFF);
+  spi1TxRx(addr & 0xFF);
   flashSelect(false);
   flashWaitBusy();
 }
@@ -496,11 +533,11 @@ static void flashProgramPage(uint32_t addr, const uint8_t *buf, uint32_t len) {
   flashWaitBusy();
   flashWriteEnable();
   flashSelect(true);
-  SPI.transfer(0x02);
-  SPI.transfer((addr >> 16) & 0xFF);
-  SPI.transfer((addr >> 8) & 0xFF);
-  SPI.transfer(addr & 0xFF);
-  for (uint32_t i = 0; i < len; ++i) SPI.transfer(buf[i]);
+  spi1TxRx(0x02);
+  spi1TxRx((addr >> 16) & 0xFF);
+  spi1TxRx((addr >> 8) & 0xFF);
+  spi1TxRx(addr & 0xFF);
+  for (uint32_t i = 0; i < len; ++i) spi1TxRx(buf[i]);
   flashSelect(false);
   flashWaitBusy();
 }
@@ -805,7 +842,7 @@ void loop() {
   drawCrosshair((int)imgX + (31 - (minIdx % 32)) * 8 + 4, (int)imgY + (minIdx / 32) * 8 + 4, 0xF81F);
   drawCrosshair((int)imgX + 128, (int)imgY + 96, 0xFFFF);
 
-  // Clean landscape HUD (A1 readout removed)
+  // Clean landscape HUD
   char buf[24];
   int minI = (int)roundf(minT), maxI = (int)roundf(maxT), ctrI = (int)roundf(toGrid[12 * 32 + 16]);
   snprintf(buf, sizeof(buf), "CTR:%dC  ", ctrI); drawText(4,   8, buf, 0xFFFF, 0x0000);
