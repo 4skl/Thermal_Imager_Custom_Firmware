@@ -60,7 +60,7 @@ struct Settings {
   uint8_t rotation;      // 0:0x60 1:0xA0
   uint8_t hudMode;       // 0:Full 1:Minimal 2:Off
   uint8_t emissivityPct; // 50..100 (default 95)
-  uint8_t usbDefault;    // 0:MSC 1:LiveStream
+  uint8_t usbDefault;    // 0:MSC 1:UVC Webcam
   uint8_t scaleLocked;   // 0:Auto 1:Locked
   uint16_t checksum;
 };
@@ -87,8 +87,13 @@ static uint16_t ramBuf[MLX_RAM_TOTAL_WORDS];
 static uint16_t *rawFrame = ramBuf;
 static uint16_t *auxData  = ramBuf + MLX_FRAME_WORDS;
 static float toGrid[768];
-static int16_t tFixed[768];
-static uint16_t rgb565Lut[256];
+
+// Exported to usb_device.h for UVC streaming
+int16_t  tFixed[768];
+uint16_t rgb565Lut[256];
+volatile int32_t uvcMinFixed = 20 * 16;
+volatile int32_t uvcScaleQ8  = (255L << 8) / (20 * 16);
+
 static uint16_t i2cHighCycles = 80U, i2cLowCycles = 40U;
 static bool mlxReady = false, frozen = false;
 static int32_t lockedMinFixed = 20 * 16, lockedMaxFixed = 40 * 16;
@@ -103,6 +108,15 @@ static uint8_t btnCur = 0, btnDeb = 0, btnStable = 0;
 static uint32_t btnDownMs = 0;
 static bool btnLongFired = false;
 static BtnEvent pendingEv = EV_NONE;
+
+static const char * const RR_STR[]      = {"0.5Hz","1Hz","2Hz","4Hz","8Hz","16Hz","32Hz"};
+static const char * const RES_STR[]     = {"16-bit","17-bit","18-bit","19-bit"};
+static const char * const RES_SHORT[]   = {"16b","17b","18b","19b"};
+static const char * const XH_STR[]      = {"ALL","CENTER","MIN/MAX","OFF"};
+static const char * const PAL_STR[]     = {"Rainbow","Ironbow","WhiteHot","Lava"};
+static const char * const PAL_SHORT[]   = {"RNB","IRN","WHT","LAV"};
+static const char * const HUD_STR[]     = {"Full","Minimal","Off"};
+static const char * const USB_STR[]     = {"USB MSC","UVC Cam"};
 
 // ---------- Clock Config (72 MHz SYSCLK, 48 MHz USB) ----------
 extern "C" void SystemClock_Config(void) {
@@ -263,6 +277,7 @@ static int mlxReadWords(uint16_t addr, uint16_t count, uint16_t *out) {
   for (uint16_t i = 0; i < n; ++i) {
     uint8_t b = i2cReadByte((i + 1U < n) ? 1U : 0U);
     if ((i & 1U) == 0U) hi = b; else out[i >> 1] = ((uint16_t)hi << 8) | b;
+    if ((i & 63U) == 0U) usbPoll();
   }
   i2cStop(); return 0;
 }
@@ -342,6 +357,7 @@ static bool mlxExtractCal(const uint16_t *ee, MlxCal *c) {
 static bool mlxWaitAndReadSubpage(uint8_t *outSubpage) {
   uint16_t status = 0;
   for (int attempt = 0; attempt < 250; ++attempt) {
+    usbPoll();
     pollButtons();
     if (pendingEv != EV_NONE) return false;
     if (mlxReadWords(MLX_STATUS_REG, 1, &status) == 0 && status != 0xFFFFU && (status & MLX_STATUS_DATA_READY)) {
@@ -387,6 +403,7 @@ static void mlxCalculateTo(const MlxCal *c, uint8_t subpage, float emissivity) {
       float t = (to4 > 0.0f) ? (fastSqrtf(fastSqrtf(to4)) - 273.15f) : MLX_TEMP_MIN;
       toGrid[idx] = (t < MLX_TEMP_MIN) ? MLX_TEMP_MIN : ((t > MLX_TEMP_MAX) ? MLX_TEMP_MAX : t);
     }
+    if ((row & 3) == 0) usbPoll();
   }
 }
 
@@ -536,7 +553,23 @@ static void drawVerticalGradientBar(void) {
 static int dispTemp(float c) { return cfg.unitF ? (int)roundf(c * 1.8f + 32.0f) : (int)roundf(c); }
 static char unitChar(void) { return cfg.unitF ? 'F' : 'C'; }
 
-// ---------- BMP Save & On-Device Gallery ----------
+// ---------- Scanline Helpers for Full-HUD BMP Captures ----------
+static void drawTextScanline(uint16_t y, uint16_t *line, uint16_t tx, uint16_t ty, const char *s, uint16_t fg) {
+  if (y < ty || y >= ty + 7U) return;
+  uint8_t row = (uint8_t)(y - ty);
+  while (*s) {
+    const uint8_t *g = font5x7[fontIndex(*s++)];
+    for (uint8_t col = 0; col < 5U; ++col)
+      if (((g[col] >> row) & 1U) && (tx + col < LCD_W)) line[tx + col] = fg;
+    tx += 6U;
+  }
+}
+static void drawCrosshairScanline(uint16_t y, uint16_t *line, int cx, int cy, uint16_t color) {
+  if (cx < 4) cx = 4; if (cy < 4) cy = 4; if (cx > 315) cx = 315; if (cy > 235) cy = 235;
+  if ((int)y == cy) { for (int x = cx - 4; x <= cx + 4; ++x) line[x] = color; }
+  else if ((int)y >= cy - 4 && (int)y <= cy + 4) line[cx] = color;
+}
+
 static uint16_t findFreeImageSlot(void) {
   for (uint16_t s = 0; s < MAX_IMG_SLOTS; ++s) if (!imageSlotIsUsed(s)) return s;
   return 0xFFFFU;
@@ -555,6 +588,7 @@ static bool saveBmpToFlash(int32_t minFixed, int32_t scaleQ8, int minIdx, int ma
 
   uint16_t line565[LCD_W];
   uint32_t writeAddr = baseAddr, pIdx = 54;
+  char u = unitChar(), buf[40];
   for (int y = (int)LCD_H - 1; y >= 0; --y) {
     memset(line565, 0, sizeof(line565));
     if (y >= 24 && y < 216) {
@@ -567,9 +601,36 @@ static bool saveBmpToFlash(int32_t minFixed, int32_t scaleQ8, int minIdx, int ma
         int32_t i0 = (v0 - minFixed) * scaleQ8, dI = (((v1 - minFixed) * scaleQ8) - i0) >> 3, cI = i0;
         for (int sx = 0; sx < 8; ++sx) { int32_t k = cI >> 8; line565[px++] = rgb565Lut[k<0?0:(k>255?255:k)]; cI += dI; }
       }
-      uint16_t bc = rgb565Lut[(uint8_t)(255U - (syAbs * 255U) / 191U)];
-      for (uint16_t x = 270; x <= 285; ++x) line565[x] = bc;
+      if (cfg.hudMode != 2U) {
+        uint16_t bc = rgb565Lut[(uint8_t)(255U - (syAbs * 255U) / 191U)];
+        for (uint16_t x = 270; x <= 285; ++x) line565[x] = bc;
+      }
     }
+    // Crosshairs in BMP
+    if (cfg.crosshairMode == 0 || cfg.crosshairMode == 2) {
+      drawCrosshairScanline(y, line565, 4 + (31 - (maxIdx % 32)) * 8 + 4, 24 + (maxIdx / 32) * 8 + 4, 0xF800);
+      drawCrosshairScanline(y, line565, 4 + (31 - (minIdx % 32)) * 8 + 4, 24 + (minIdx / 32) * 8 + 4, 0xF81F);
+    }
+    if (cfg.crosshairMode == 0 || cfg.crosshairMode == 1) {
+      drawCrosshairScanline(y, line565, 4 + 128, 24 + 96, 0xFFFF);
+    }
+    // HUD + IR Parameters in BMP
+    if (cfg.hudMode != 2U) {
+      snprintf(buf, sizeof(buf), "CTR:%3d%c", ctrI, u); drawTextScanline(y, line565, 4, 2, buf, 0xFFFF);
+      snprintf(buf, sizeof(buf), "%s %s E:%u%% %s%s",
+               RR_STR[cfg.refreshRate % 7], RES_SHORT[cfg.resolution % 4],
+               cfg.emissivityPct, PAL_SHORT[cfg.palette % 4], cfg.scaleLocked ? " LCK" : "");
+      drawTextScanline(y, line565, 4, 12, buf, 0x07FF);
+      if (cfg.hudMode == 0U) {
+        uint16_t bc = (batPct >= 50) ? 0x07E0 : ((batPct >= 20) ? 0xFFE0 : 0xF800);
+        snprintf(buf, sizeof(buf), "BAT:%3u%%", batPct); drawTextScanline(y, line565, 120, 2, buf, bc);
+        snprintf(buf, sizeof(buf), "IMG:%2u", activeImgCount + 1); drawTextScanline(y, line565, 230, 2, buf, 0x07E0);
+        snprintf(buf, sizeof(buf), "%3d%c", maxI, u); drawTextScanline(y, line565, 290, 24, buf, 0xF800);
+        snprintf(buf, sizeof(buf), "%3d%c", minI, u); drawTextScanline(y, line565, 290, 208, buf, 0xF81F);
+        snprintf(buf, sizeof(buf), "MIN:%d%c MAX:%d%c", minI, u, maxI, u); drawTextScanline(y, line565, 4, 224, buf, 0xFFFF);
+      }
+    }
+
     for (uint16_t x = 0; x < LCD_W; ++x) {
       uint16_t c = line565[x];
       uint8_t bgr[3] = {(uint8_t)((c & 0x1F)<<3), (uint8_t)((c >> 3) & 0xFC), (uint8_t)((c >> 8) & 0xF8)};
@@ -585,6 +646,7 @@ static bool saveBmpToFlash(int32_t minFixed, int32_t scaleQ8, int minIdx, int ma
   return true;
 }
 
+// ---------- On-Device Gallery ----------
 static void displayBmpFromFlash(uint16_t slot) {
   uint32_t base = IMG_DATA_OFFSET + (uint32_t)slot * IMG_SLOT_SIZE + 54UL;
   uint8_t rowBgr[LCD_W * 3U];
@@ -607,8 +669,7 @@ static void runGallery(void) {
   fillRect(0, 0, LCD_W, LCD_H, 0x0000);
   if (activeImgCount == 0) {
     drawText(90, 110, "NO SAVED IMAGES", 0xFFE0, 0x0000);
-    delay(900);
-    appState = APP_LIVE; return;
+    delay(900); appState = APP_LIVE; return;
   }
   int cur = 0;
   while (cur < MAX_IMG_SLOTS && !imageSlotIsUsed(cur)) cur++;
@@ -617,16 +678,11 @@ static void runGallery(void) {
     if (dirty) { displayBmpFromFlash((uint16_t)cur); dirty = false; }
     BtnEvent ev = takeButtonEvent();
     if (ev == EV_B1_LONG) { appState = APP_LIVE; break; }
-    else if (ev == EV_B1_SHORT) {
-      do { cur = (cur + 1) % MAX_IMG_SLOTS; } while (!imageSlotIsUsed(cur));
-      dirty = true;
-    } else if (ev == EV_B2_SHORT) {
-      do { cur = (cur + MAX_IMG_SLOTS - 1) % MAX_IMG_SLOTS; } while (!imageSlotIsUsed(cur));
-      dirty = true;
-    } else if (ev == EV_B2_LONG) {
+    else if (ev == EV_B1_SHORT) { do { cur = (cur + 1) % MAX_IMG_SLOTS; } while (!imageSlotIsUsed(cur)); dirty = true; }
+    else if (ev == EV_B2_SHORT) { do { cur = (cur + MAX_IMG_SLOTS - 1) % MAX_IMG_SLOTS; } while (!imageSlotIsUsed(cur)); dirty = true; }
+    else if (ev == EV_B2_LONG) {
       drawText(100, 115, "DELETING...", 0xF800, 0x0000);
-      imageSlotMarkDeleted((uint16_t)cur);
-      processPendingErases();
+      imageSlotMarkDeleted((uint16_t)cur); processPendingErases();
       if (activeImgCount == 0) { appState = APP_LIVE; break; }
       while (!imageSlotIsUsed(cur)) cur = (cur + 1) % MAX_IMG_SLOTS;
       dirty = true;
@@ -638,13 +694,6 @@ static void runGallery(void) {
 }
 
 // ---------- Settings Menu ----------
-static const char * const RR_STR[]  = {"0.5Hz","1Hz","2Hz","4Hz","8Hz","16Hz","32Hz"};
-static const char * const RES_STR[] = {"16-bit","17-bit","18-bit","19-bit"};
-static const char * const XH_STR[]  = {"ALL","CENTER","MIN/MAX","OFF"};
-static const char * const PAL_STR[] = {"Rainbow","Ironbow","WhiteHot","Lava"};
-static const char * const HUD_STR[] = {"Full","Minimal","Off"};
-static const char * const USB_STR[] = {"USB MSC","Live Cam"};
-
 static void drawMenu(uint8_t sel) {
   static const char * const LABELS[12] = {
     "Refresh Rate", "ADC Resolution", "Crosshair", "Palette",
@@ -678,17 +727,15 @@ static void drawMenu(uint8_t sel) {
 }
 
 static void runMenu(void) {
-  uint8_t sel = 0;
-  bool dirty = true;
+  uint8_t sel = 0; bool dirty = true;
   while (appState == APP_MENU) {
     if (dirty) { drawMenu(sel); dirty = false; }
     BtnEvent ev = takeButtonEvent();
     if (ev == EV_B1_LONG || ev == EV_B2_LONG) {
       saveSettings(); applyMlxConfig(); buildPaletteLut(cfg.palette); applyLcdRotation();
       appState = APP_LIVE; break;
-    } else if (ev == EV_B1_SHORT) {
-      sel = (sel + 1) % 12; dirty = true;
-    } else if (ev == EV_B2_SHORT) {
+    } else if (ev == EV_B1_SHORT) { sel = (sel + 1) % 12; dirty = true; }
+    else if (ev == EV_B2_SHORT) {
       switch (sel) {
         case 0: cfg.refreshRate = (cfg.refreshRate + 1) % 7; break;
         case 1: cfg.resolution = (cfg.resolution + 1) % 4; break;
@@ -704,8 +751,7 @@ static void runMenu(void) {
         case 11:
           drawText(90, 224, "ERASING ALL...", 0xF800, 0x0000);
           for (uint16_t s = 0; s < MAX_IMG_SLOTS; ++s) if (imageSlotIsUsed(s)) imageSlotMarkDeleted(s);
-          processPendingErases();
-          break;
+          processPendingErases(); break;
       }
       dirty = true;
     }
@@ -715,37 +761,48 @@ static void runMenu(void) {
   drawVerticalGradientBar();
 }
 
-// ---------- USB Mode (MSC or Live Camera) ----------
+// ---------- USB Mode (MSC or UVC Webcam) ----------
 static void runUsbMode(void) {
   fillRect(0, 0, LCD_W, LCD_H, 0x0000);
   if (cfg.usbDefault == 0) {
     drawText(75, 95,  "USB MASS STORAGE MODE", 0x07E0, 0x0000);
     drawText(55, 120, "Hold any button to exit", 0xFFFF, 0x0000);
-    usbStart(USB_MSC); // LCD is NOT touched after this point (protects PB9 pull-up)
+    usbStart(USB_MSC); // LCD untouched while USB is active (protects PB9 pull-up)
     while (appState == APP_USB) {
-      usbMscPoll();
+      usbPoll();
       BtnEvent ev = takeButtonEvent();
       if (ev == EV_B1_LONG || ev == EV_B2_LONG) appState = APP_LIVE;
     }
     usbStop();
     processPendingErases();
   } else {
-    drawText(70, 95,  "USB LIVE CAMERA (CDC)", 0x07FF, 0x0000);
+    drawText(65, 95,  "USB WEBCAM MODE (UVC)", 0x07FF, 0x0000);
     drawText(55, 120, "Hold any button to exit", 0xFFFF, 0x0000);
-    usbStart(USB_CDC);
+    usbStart(USB_UVC);
     while (appState == APP_USB) {
+      usbPoll();
       BtnEvent ev = takeButtonEvent();
       if (ev == EV_B1_LONG || ev == EV_B2_LONG) { appState = APP_LIVE; break; }
       uint8_t sp = 0;
       if (mlxReady && mlxWaitAndReadSubpage(&sp)) {
         mlxCalculateTo(&mlxCal, sp, cfg.emissivityPct / 100.0f);
-        for (int i = 0; i < 768; ++i) tFixed[i] = (int16_t)(toGrid[i] * 16.0f);
-        usbCdcSendThermalFrame(tFixed);
+        float minT = MLX_TEMP_MAX, maxT = MLX_TEMP_MIN;
+        for (int i = 0; i < 768; ++i) {
+          float t = toGrid[i];
+          if (t < minT) minT = t;
+          if (t > maxT) maxT = t;
+          tFixed[i] = (int16_t)(t * 16.0f);
+        }
+        int32_t minF = cfg.scaleLocked ? lockedMinFixed : (int32_t)(minT * 16.0f);
+        int32_t maxF = cfg.scaleLocked ? lockedMaxFixed : (int32_t)(maxT * 16.0f);
+        int32_t span = maxF - minF;
+        if (span < 64) { int32_t mid = (minF + maxF) >> 1; minF = mid - 32; span = 64; }
+        uvcMinFixed = minF;
+        uvcScaleQ8  = (255L << 8) / span;
       }
     }
     usbStop();
   }
-  // Restore GPIOB as LCD output after USB stops
   GPIOB->CRL = 0x33333333; GPIOB->CRH = 0x33333333;
   fillRect(0, 0, LCD_W, LCD_H, 0x0000);
   drawVerticalGradientBar();
@@ -832,6 +889,8 @@ void loop() {
   int32_t spanFixed = maxFixed - minFixed;
   if (spanFixed < 64) { int32_t mid = (minFixed + maxFixed) >> 1; minFixed = mid - 32; spanFixed = 64; }
   int32_t scaleQ8 = (255L << 8) / spanFixed;
+  uvcMinFixed = minFixed;
+  uvcScaleQ8  = scaleQ8;
 
   const uint16_t imgX = 4U, imgY = 24U;
   GPIOA->BRR = (1U << 3);
@@ -869,15 +928,19 @@ void loop() {
   int minI = dispTemp(minT), maxI = dispTemp(maxT), ctrI = dispTemp(toGrid[12 * 32 + 16]);
   uint8_t batPct = readBatteryPct();
   if (cfg.hudMode != 2U) {
-    char buf[28]; char u = unitChar();
-    snprintf(buf, sizeof(buf), "CTR:%3d%c ", ctrI, u); drawText(4, 8, buf, 0xFFFF, 0x0000);
+    char buf[40]; char u = unitChar();
+    snprintf(buf, sizeof(buf), "CTR:%3d%c ", ctrI, u); drawText(4, 2, buf, 0xFFFF, 0x0000);
+    snprintf(buf, sizeof(buf), "%s %s E:%u%% %s%s  ",
+             RR_STR[cfg.refreshRate % 7], RES_SHORT[cfg.resolution % 4],
+             cfg.emissivityPct, PAL_SHORT[cfg.palette % 4], cfg.scaleLocked ? " LCK" : "");
+    drawText(4, 12, buf, 0x07FF, 0x0000);
     if (cfg.hudMode == 0U) {
       uint16_t bc = (batPct >= 50) ? 0x07E0 : ((batPct >= 20) ? 0xFFE0 : 0xF800);
-      snprintf(buf, sizeof(buf), "BAT:%3u%% ", batPct); drawText(120, 8, buf, bc, 0x0000);
-      snprintf(buf, sizeof(buf), "IMG:%2u  ", activeImgCount); drawText(230, 8, buf, 0x07E0, 0x0000);
+      snprintf(buf, sizeof(buf), "BAT:%3u%% ", batPct); drawText(120, 2, buf, bc, 0x0000);
+      snprintf(buf, sizeof(buf), "IMG:%2u  ", activeImgCount); drawText(230, 2, buf, 0x07E0, 0x0000);
       snprintf(buf, sizeof(buf), "%3d%c", maxI, u); drawText(290, 24, buf, 0xF800, 0x0000);
       snprintf(buf, sizeof(buf), "%3d%c", minI, u); drawText(290, 208, buf, 0xF81F, 0x0000);
-      snprintf(buf, sizeof(buf), "MIN:%d%c MAX:%d%c %s ", minI, u, maxI, u, cfg.scaleLocked ? "LCK" : "   ");
+      snprintf(buf, sizeof(buf), "MIN:%d%c MAX:%d%c   ", minI, u, maxI, u);
       drawText(4, 224, buf, 0xFFFF, 0x0000);
     }
   }

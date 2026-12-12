@@ -7,6 +7,12 @@ extern void flashRead(uint32_t addr, uint8_t *buf, uint32_t len);
 extern bool imageSlotIsUsed(uint16_t slot);
 extern void imageSlotMarkDeleted(uint16_t slot);
 
+// Shared live thermal frame & LUT from main.cpp for UVC streaming
+extern int16_t  tFixed[768];
+extern uint16_t rgb565Lut[256];
+extern volatile int32_t uvcMinFixed;
+extern volatile int32_t uvcScaleQ8;
+
 #define MSC_IMG_DATA_OFFSET  65536UL
 #define MSC_IMG_SLOT_SIZE    233472UL
 #define MSC_BMP_FILE_SIZE    (54UL + 320UL * 240UL * 3UL)
@@ -27,7 +33,14 @@ extern void imageSlotMarkDeleted(uint16_t slot);
 #define MSC_FAT_DATE          0x5C21U
 #define MSC_FAT_TIME          0x6000U
 
-enum UsbRunMode : uint8_t { USB_OFF = 0, USB_MSC = 1, USB_CDC = 2 };
+// UVC 1.1 Uncompressed YUY2 128x96 (4x upscale of 32x24)
+#define UVC_W            128U
+#define UVC_H            96U
+#define UVC_FRAME_BYTES  (UVC_W * UVC_H * 2UL)   // 24,576 bytes
+#define UVC_PKT_MAX      158U                    // 2B header + 156B payload (39 YUY2 macropixels)
+#define UVC_PAYLOAD_MAX  156U
+
+enum UsbRunMode : uint8_t { USB_OFF = 0, USB_MSC = 1, USB_UVC = 2 };
 
 #ifdef MSC_DP_PULLUP_PIN
   #ifndef MSC_DP_PULLUP_ON_LEVEL
@@ -47,21 +60,39 @@ enum UsbRunMode : uint8_t { USB_OFF = 0, USB_MSC = 1, USB_CDC = 2 };
 static PCD_HandleTypeDef hpcd;
 static volatile UsbRunMode usbRunMode = USB_OFF;
 static volatile uint8_t usbConfig = 0;
-static volatile bool cdcTxBusy = false;
 static volatile bool mscNeedSector = false;
 
 static const uint8_t *ep0TxPtr = nullptr;
 static uint16_t ep0TxRem = 0;
 
+// MSC state
 enum BotState : uint8_t { BOT_IDLE, BOT_DATA_IN, BOT_DATA_OUT, BOT_CSW, BOT_STALLED, BOT_FATAL };
 static volatile BotState botState = BOT_IDLE;
-
 static uint8_t ep1OutBuf[64], ep1InBuf[64], sectorBuf[MSC_SECTOR_SIZE], cswBuf[16], ep0Buf[8];
 static uint32_t cbwTag = 0, cbwDataLen = 0, sentBytes = 0;
 static bool cbwDirIn = true, readActive = false, writeActive = false;
 static uint32_t curLba = 0, remBlocks = 0, writeOffset = 0;
 static uint8_t stalledEp = 0, senseKey = 0, senseAsc = 0, senseAscq = 0;
-static uint8_t cdcLineCoding[7] = {0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08}; // 115200 8N1
+
+// UVC state
+static volatile bool uvcStreaming = false;
+static volatile bool uvcNeedPkt = false;
+static uint8_t uvcPktBuf[UVC_PKT_MAX];
+static uint32_t uvcBytePos = 0;
+static uint8_t uvcFid = 0;
+static uint8_t uvcProbe[26] = {
+  0x00, 0x00,             // bmHint
+  0x01,                   // bFormatIndex
+  0x01,                   // bFrameIndex
+  0x80, 0x84, 0x1E, 0x00, // dwFrameInterval = 2,000,000 (5 fps)
+  0x00, 0x00,             // wKeyFrameRate
+  0x00, 0x00,             // wPFrameRate
+  0x00, 0x00,             // wCompQuality
+  0x00, 0x00,             // wCompWindowSize
+  0x00, 0x00,             // wDelay
+  0x00, 0x60, 0x00, 0x00, // dwMaxVideoFrameSize = 24576
+  UVC_PKT_MAX, 0x00, 0x00, 0x00 // dwMaxPayloadTransferSize = 158
+};
 
 static inline void uPut16(uint8_t *p, uint16_t v) { p[0] = v; p[1] = v >> 8; }
 static inline void uPut32(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
@@ -79,20 +110,46 @@ static const uint8_t mscCfgDesc[32] = {
   7, 5, 0x81, 0x02, 64, 0, 0,
   7, 5, 0x01, 0x02, 64, 0, 0
 };
-static const uint8_t cdcDevDesc[18] = {
-  18, 1, 0x00, 0x02, 0x02, 0, 0, 64, 0x83, 0x04, 0x40, 0x57, 0x00, 0x01, 1, 2, 3, 1
+
+static const uint8_t uvcDevDesc[18] = {
+  18, 1, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 0x83, 0x04, 0x41, 0x57, 0x00, 0x01, 1, 2, 3, 1
 };
-static const uint8_t cdcCfgDesc[67] = {
-  9, 2, 67, 0, 2, 1, 0, 0x80, 50,
-  9, 4, 0, 0, 1, 0x02, 0x02, 0x01, 0,
-  5, 0x24, 0x00, 0x10, 0x01,
-  5, 0x24, 0x01, 0x00, 0x01,
-  4, 0x24, 0x02, 0x02,
-  5, 0x24, 0x06, 0x00, 0x01,
-  7, 5, 0x82, 0x03, 8, 0, 16,
-  9, 4, 1, 0, 2, 0x0A, 0x00, 0x00, 0,
-  7, 5, 0x01, 0x02, 64, 0, 0,
-  7, 5, 0x81, 0x02, 64, 0, 0
+static const uint8_t uvcCfgDesc[167] = {
+  // Configuration (9)
+  9, 2, 167, 0, 2, 1, 0, 0x80, 50,
+  // IAD (8)
+  8, 11, 0, 2, 0x0E, 0x03, 0x00, 2,
+  // VC Interface 0 (9)
+  9, 4, 0, 0, 0, 0x0E, 0x01, 0x00, 2,
+  // VC Header (13) - total VC = 39
+  13, 0x24, 0x01, 0x10, 0x01, 39, 0, 0x00, 0x6C, 0xDC, 0x02, 1, 1,
+  // VC Input Terminal: Camera (17)
+  17, 0x24, 0x02, 1, 0x01, 0x02, 0, 0, 0,0, 0,0, 0,0, 2, 0,0,
+  // VC Output Terminal: USB Streaming (9)
+  9, 0x24, 0x03, 2, 0x01, 0x01, 0, 1, 0,
+  // VS Interface 1 Alt 0 (9)
+  9, 4, 1, 0, 0, 0x0E, 0x02, 0x00, 0,
+  // VS Input Header (14) - total VS = 77
+  14, 0x24, 0x01, 1, 77, 0, 0x81, 0, 2, 0, 0, 0, 1, 0,
+  // VS Uncompressed Format: YUY2 (27)
+  27, 0x24, 0x04, 1, 1,
+  'Y','U','Y','2', 0x00,0x00, 0x10,0x00, 0x80,0x00, 0x00,0xAA,0x00,0x38,0x9B,0x71,
+  16, 1, 0, 0, 0, 0,
+  // VS Uncompressed Frame: 128x96 @ 5 fps (30)
+  30, 0x24, 0x05, 1, 0,
+  UVC_W & 0xFF, UVC_W >> 8, UVC_H & 0xFF, UVC_H >> 8,
+  0x00, 0x00, 0x0F, 0x00, // minBitRate ~983040
+  0x00, 0x00, 0x0F, 0x00, // maxBitRate
+  0x00, 0x60, 0x00, 0x00, // maxVideoFrameBufSize = 24576
+  0x80, 0x84, 0x1E, 0x00, // defaultFrameInterval = 2,000,000 (5 fps)
+  1,                      // bFrameIntervalType = 1 discrete
+  0x80, 0x84, 0x1E, 0x00, // dwFrameInterval[0]
+  // VS Color Matching (6)
+  6, 0x24, 0x0D, 1, 1, 4,
+  // VS Interface 1 Alt 1 (9)
+  9, 4, 1, 1, 1, 0x0E, 0x02, 0x00, 0,
+  // Isochronous IN EP 0x81 (7)
+  7, 5, 0x81, 0x05, UVC_PKT_MAX, 0x00, 1
 };
 
 static const uint8_t usbStrLang[4]  = {4, 3, 0x09, 0x04};
@@ -107,6 +164,50 @@ static void usbBuildSerial(void) {
   usbStrSer[0] = sizeof(usbStrSer); usbStrSer[1] = 3;
   for (int i = 0; i < 8; ++i) { usbStrSer[2 + 2*i] = hexd[(a >> (28 - 4*i)) & 0xF]; usbStrSer[3 + 2*i] = 0; }
   for (int i = 0; i < 4; ++i) { usbStrSer[18 + 2*i] = hexd[(b >> (12 - 4*i)) & 0xF]; usbStrSer[19 + 2*i] = 0; }
+}
+
+// --- UVC YUY2 On-the-Fly Packet Builder ---
+static inline void uvcRgb565ToYuv(uint16_t c, uint8_t &Y, uint8_t &U, uint8_t &V) {
+  int r = (c >> 8) & 0xF8, g = (c >> 3) & 0xFC, b = (c << 3) & 0xF8;
+  int y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+  int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+  int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+  Y = (uint8_t)(y < 0 ? 0 : (y > 255 ? 255 : y));
+  U = (uint8_t)(u < 0 ? 0 : (u > 255 ? 255 : u));
+  V = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+static uint16_t uvcBuildNextPacket(void) {
+  uint32_t rem = UVC_FRAME_BYTES - uvcBytePos;
+  uint32_t pay = (rem > UVC_PAYLOAD_MAX) ? UVC_PAYLOAD_MAX : rem;
+  bool eof = (uvcBytePos + pay >= UVC_FRAME_BYTES);
+  uvcPktBuf[0] = 2; // bHeaderLength
+  uvcPktBuf[1] = (uvcFid & 1U) | (eof ? 0x02U : 0x00U);
+
+  int32_t minF = uvcMinFixed, scQ8 = uvcScaleQ8;
+  uint32_t pxIdx = uvcBytePos >> 1;
+  for (uint32_t i = 0; i < pay; i += 4U, pxIdx += 2U) {
+    uint32_t y = pxIdx / UVC_W;
+    uint32_t x = pxIdx % UVC_W;
+    uint32_t sr = y >> 2;
+    uint32_t sc0 = 31U - (x >> 2);
+    uint32_t sc1 = 31U - ((x + 1U) >> 2);
+    int32_t k0 = ((tFixed[sr * 32U + sc0] - minF) * scQ8) >> 8;
+    int32_t k1 = ((tFixed[sr * 32U + sc1] - minF) * scQ8) >> 8;
+    uint16_t c0 = rgb565Lut[k0 < 0 ? 0 : (k0 > 255 ? 255 : k0)];
+    uint16_t c1 = rgb565Lut[k1 < 0 ? 0 : (k1 > 255 ? 255 : k1)];
+    uint8_t y0, u0, v0, y1, u1, v1;
+    uvcRgb565ToYuv(c0, y0, u0, v0);
+    uvcRgb565ToYuv(c1, y1, u1, v1);
+    uvcPktBuf[2 + i]     = y0;
+    uvcPktBuf[2 + i + 1] = u0;
+    uvcPktBuf[2 + i + 2] = y1;
+    uvcPktBuf[2 + i + 3] = v0;
+  }
+
+  uvcBytePos += pay;
+  if (eof) { uvcBytePos = 0; uvcFid ^= 1U; }
+  return (uint16_t)(2U + pay);
 }
 
 // --- Virtual FAT16 ---
@@ -177,18 +278,15 @@ static void mscProcessWriteSector(uint32_t lba, const uint8_t *buf) {
   }
 }
 
-// --- EP0 / BOT helpers ---
+// --- EP0 & BOT helpers ---
 static void ep0SendNext(void) {
   uint16_t chunk = (ep0TxRem > 64U) ? 64U : ep0TxRem;
   HAL_PCD_EP_Transmit(&hpcd, 0x80, (uint8_t *)ep0TxPtr, chunk);
-  ep0TxPtr += chunk;
-  ep0TxRem -= chunk;
+  ep0TxPtr += chunk; ep0TxRem -= chunk;
 }
 static inline void ep0Send(const uint8_t *p, uint16_t len, uint16_t wLen) {
   if (len > wLen) len = wLen;
-  ep0TxPtr = p;
-  ep0TxRem = len;
-  ep0SendNext();
+  ep0TxPtr = p; ep0TxRem = len; ep0SendNext();
 }
 static inline void ep0Ack(void)   { ep0TxRem = 0; HAL_PCD_EP_Transmit(&hpcd, 0x80, nullptr, 0); }
 static inline void ep0Stall(void) { ep0TxRem = 0; HAL_PCD_EP_SetStall(&hpcd, 0x80); }
@@ -202,7 +300,7 @@ static void mscSendCsw(uint8_t status) {
 }
 static void mscFail(uint8_t key, uint8_t asc, uint8_t ascq) {
   senseKey = key; senseAsc = asc; senseAscq = ascq;
-  sentBytes = 0; readActive = writeActive = false; mscNeedSector = false;
+  sentBytes = 0; readActive = writeActive = false;
   if (cbwDataLen == 0) { mscSendCsw(1); return; }
   stalledEp = cbwDirIn ? 0x81 : 0x01; botState = BOT_STALLED;
   HAL_PCD_EP_SetStall(&hpcd, stalledEp);
@@ -216,14 +314,11 @@ static void mscSendData(const uint8_t *src, uint32_t n, uint32_t alloc) {
 }
 static void mscHandleCbw(const uint8_t *cbw, uint32_t len) {
   if (len != 31 || memcmp(cbw, "USBC", 4) != 0) {
-    botState = BOT_FATAL;
-    HAL_PCD_EP_SetStall(&hpcd, 0x81);
-    HAL_PCD_EP_SetStall(&hpcd, 0x01);
-    return;
+    botState = BOT_FATAL; HAL_PCD_EP_SetStall(&hpcd, 0x81); HAL_PCD_EP_SetStall(&hpcd, 0x01); return;
   }
   cbwTag = uGet32(&cbw[4]); cbwDataLen = uGet32(&cbw[8]); cbwDirIn = (cbw[12] & 0x80) != 0;
   const uint8_t *cb = &cbw[15];
-  sentBytes = 0; readActive = writeActive = false; mscNeedSector = false;
+  sentBytes = 0; readActive = writeActive = false;
   if ((cbw[13] & 0x0F) != 0) { mscFail(5, 0x25, 0); return; }
   switch (cb[0]) {
     case 0x00: case 0x1B: case 0x1E: case 0x2F: case 0x35: case 0x04: mscSendCsw(0); break;
@@ -244,8 +339,7 @@ static void mscHandleCbw(const uint8_t *cbw, uint32_t len) {
       if (blks == 0) { mscSendCsw(0); break; }
       if (lba >= MSC_TOTAL_SECTORS || blks > MSC_TOTAL_SECTORS - lba) { mscFail(5, 0x21, 0); break; }
       curLba = lba; remBlocks = blks; readActive = true; botState = BOT_DATA_IN;
-      mscNeedSector = true;
-      break;
+      mscNeedSector = true; break;
     }
     case 0x2A: case 0xAA: {
       uint32_t lba = uGet32BE(&cb[2]), blks = (cb[0]==0x2A) ? (((uint32_t)cb[7]<<8)|cb[8]) : uGet32BE(&cb[6]);
@@ -259,7 +353,8 @@ static void mscHandleCbw(const uint8_t *cbw, uint32_t len) {
 
 // --- HAL PCD Callbacks ---
 extern "C" void HAL_PCD_ResetCallback(PCD_HandleTypeDef *p) {
-  usbConfig = 0; botState = BOT_IDLE; cdcTxBusy = false; ep0TxRem = 0; mscNeedSector = false;
+  usbConfig = 0; botState = BOT_IDLE; ep0TxRem = 0; mscNeedSector = false;
+  uvcStreaming = false; uvcNeedPkt = false;
   HAL_PCD_EP_Open(p, 0x00, 64, EP_TYPE_CTRL);
   HAL_PCD_EP_Open(p, 0x80, 64, EP_TYPE_CTRL);
 }
@@ -275,13 +370,20 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
       else if (bmReq == 0x21 && bReq == 0xFF) {
         botState = BOT_IDLE; readActive = false; mscNeedSector = false;
         HAL_PCD_EP_ClrStall(p, 0x81); HAL_PCD_EP_ClrStall(p, 0x01);
-        HAL_PCD_EP_Receive(p, 0x01, ep1OutBuf, 64);
-        ep0Ack();
+        HAL_PCD_EP_Receive(p, 0x01, ep1OutBuf, 64); ep0Ack();
       } else ep0Stall();
-    } else if (usbRunMode == USB_CDC) {
-      if (bReq == 0x21) ep0Send(cdcLineCoding, 7, wLen);
-      else if (bReq == 0x20) { HAL_PCD_EP_Receive(p, 0x00, cdcLineCoding, 7); ep0Ack(); }
-      else ep0Ack();
+    } else if (usbRunMode == USB_UVC) {
+      if ((wIdx & 0xFF) == 1 && ((wVal >> 8) == 1 || (wVal >> 8) == 2)) {
+        if (bReq == 0x01) { // SET_CUR (Probe/Commit)
+          HAL_PCD_EP_Receive(p, 0x00, uvcProbe, (wLen > 26U) ? 26U : wLen);
+        } else if (bReq == 0x81 || bReq == 0x82 || bReq == 0x83 || bReq == 0x87) { // GET_CUR/MIN/MAX/DEF
+          ep0Send(uvcProbe, 26, wLen);
+        } else if (bReq == 0x85) { // GET_LEN
+          ep0Buf[0] = 26; ep0Buf[1] = 0; ep0Send(ep0Buf, 2, wLen);
+        } else if (bReq == 0x86) { // GET_INFO
+          ep0Buf[0] = 0x03; ep0Send(ep0Buf, 1, wLen);
+        } else ep0Stall();
+      } else ep0Stall();
     }
     return;
   }
@@ -301,8 +403,8 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
     case 0x06: {
       const uint8_t *ptr = nullptr; uint16_t len = 0;
       uint8_t type = wVal >> 8, idx = wVal & 0xFF;
-      if (type == 1) { ptr = (usbRunMode == USB_CDC) ? cdcDevDesc : mscDevDesc; len = 18; }
-      else if (type == 2 && idx == 0) { ptr = (usbRunMode == USB_CDC) ? cdcCfgDesc : mscCfgDesc; len = (usbRunMode == USB_CDC) ? sizeof(cdcCfgDesc) : sizeof(mscCfgDesc); }
+      if (type == 1) { ptr = (usbRunMode == USB_UVC) ? uvcDevDesc : mscDevDesc; len = 18; }
+      else if (type == 2 && idx == 0) { ptr = (usbRunMode == USB_UVC) ? uvcCfgDesc : mscCfgDesc; len = (usbRunMode == USB_UVC) ? sizeof(uvcCfgDesc) : sizeof(mscCfgDesc); }
       else if (type == 3) {
         if (idx == 0) { ptr = usbStrLang; len = sizeof(usbStrLang); }
         else if (idx == 1) { ptr = usbStrMfg; len = sizeof(usbStrMfg); }
@@ -316,11 +418,22 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
     case 0x09:
       usbConfig = (uint8_t)(wVal & 0xFF);
       if (usbConfig == 1) {
-        HAL_PCD_EP_Open(p, 0x81, 64, EP_TYPE_BULK);
-        HAL_PCD_EP_Open(p, 0x01, 64, EP_TYPE_BULK);
-        if (usbRunMode == USB_CDC) HAL_PCD_EP_Open(p, 0x82, 8, EP_TYPE_INTR);
-        botState = BOT_IDLE; readActive = false; cdcTxBusy = false; mscNeedSector = false;
-        HAL_PCD_EP_Receive(p, 0x01, ep1OutBuf, 64);
+        if (usbRunMode == USB_MSC) {
+          HAL_PCD_EP_Open(p, 0x81, 64, EP_TYPE_BULK);
+          HAL_PCD_EP_Open(p, 0x01, 64, EP_TYPE_BULK);
+          botState = BOT_IDLE; readActive = false; mscNeedSector = false;
+          HAL_PCD_EP_Receive(p, 0x01, ep1OutBuf, 64);
+        } else if (usbRunMode == USB_UVC) {
+          HAL_PCD_EP_Open(p, 0x81, UVC_PKT_MAX, EP_TYPE_ISOC);
+          uvcStreaming = false; uvcNeedPkt = false;
+        }
+      }
+      ep0Ack(); break;
+    case 0x0B: // SET_INTERFACE
+      if (usbRunMode == USB_UVC && wIdx == 1) {
+        uvcStreaming = (wVal == 1);
+        uvcBytePos = 0; uvcFid = 0;
+        uvcNeedPkt = uvcStreaming;
       }
       ep0Ack(); break;
     default: ep0Stall(); break;
@@ -334,7 +447,10 @@ extern "C" void HAL_PCD_DataInStageCallback(PCD_HandleTypeDef *p, uint8_t epnum)
     return;
   }
   if (epnum != 1) return;
-  if (usbRunMode == USB_CDC) { cdcTxBusy = false; return; }
+  if (usbRunMode == USB_UVC) {
+    if (uvcStreaming) uvcNeedPkt = true;
+    return;
+  }
   if (botState == BOT_DATA_IN) {
     if (readActive) {
       sentBytes += MSC_SECTOR_SIZE; remBlocks--; curLba++;
@@ -348,9 +464,13 @@ extern "C" void HAL_PCD_DataInStageCallback(PCD_HandleTypeDef *p, uint8_t epnum)
   }
 }
 
+extern "C" void HAL_PCD_ISOINIncompleteCallback(PCD_HandleTypeDef *p, uint8_t epnum) {
+  if (usbRunMode == USB_UVC && epnum == 1 && uvcStreaming) uvcNeedPkt = true;
+}
+
 extern "C" void HAL_PCD_DataOutStageCallback(PCD_HandleTypeDef *p, uint8_t epnum) {
-  if (epnum != 1) return;
-  if (usbRunMode == USB_CDC) { HAL_PCD_EP_Receive(p, 0x01, ep1OutBuf, 64); return; }
+  if (epnum == 0) { ep0Ack(); return; }
+  if (epnum != 1 || usbRunMode != USB_MSC) return;
   uint32_t rxLen = HAL_PCD_EP_GetRxCount(p, 0x01);
   if (botState == BOT_IDLE) mscHandleCbw(ep1OutBuf, rxLen);
   else if (botState == BOT_DATA_OUT && writeActive) {
@@ -367,7 +487,8 @@ extern "C" void USB_LP_CAN1_RX0_IRQHandler(void) { HAL_PCD_IRQHandler(&hpcd); }
 
 static bool usbStart(UsbRunMode mode) {
   if (usbRunMode != USB_OFF) return true;
-  usbRunMode = mode; usbConfig = 0; botState = BOT_IDLE; cdcTxBusy = false; ep0TxRem = 0; mscNeedSector = false;
+  usbRunMode = mode; usbConfig = 0; botState = BOT_IDLE;
+  ep0TxRem = 0; mscNeedSector = false; uvcStreaming = false; uvcNeedPkt = false;
   usbBuildSerial();
 
   uint32_t sys = HAL_RCC_GetSysClockFreq();
@@ -390,9 +511,13 @@ static bool usbStart(UsbRunMode mode) {
 
   HAL_PCDEx_PMAConfig(&hpcd, 0x00, PCD_SNG_BUF, 0x040);
   HAL_PCDEx_PMAConfig(&hpcd, 0x80, PCD_SNG_BUF, 0x080);
-  HAL_PCDEx_PMAConfig(&hpcd, 0x81, PCD_SNG_BUF, 0x0C0);
-  HAL_PCDEx_PMAConfig(&hpcd, 0x01, PCD_SNG_BUF, 0x100);
-  HAL_PCDEx_PMAConfig(&hpcd, 0x82, PCD_SNG_BUF, 0x140);
+  if (mode == USB_UVC) {
+    // Double-buffered Isochronous IN: 2 x 160B (0x0C0..0x1FF fits in 512B PMA)
+    HAL_PCDEx_PMAConfig(&hpcd, 0x81, PCD_DBL_BUF, (0x0C0UL << 16) | 0x160UL);
+  } else {
+    HAL_PCDEx_PMAConfig(&hpcd, 0x81, PCD_SNG_BUF, 0x0C0);
+    HAL_PCDEx_PMAConfig(&hpcd, 0x01, PCD_SNG_BUF, 0x100);
+  }
 
   HAL_NVIC_SetPriority(USB_LP_CAN1_RX0_IRQn, 1, 0);
   HAL_NVIC_EnableIRQ(USB_LP_CAN1_RX0_IRQn);
@@ -407,37 +532,18 @@ static void usbStop(void) {
   HAL_NVIC_DisableIRQ(USB_LP_CAN1_RX0_IRQn);
   __HAL_RCC_USB_CLK_DISABLE();
   usbPullup(false);
-  usbRunMode = USB_OFF;
-  usbConfig = 0;
-  cdcTxBusy = false;
-  ep0TxRem = 0;
-  mscNeedSector = false;
+  usbRunMode = USB_OFF; usbConfig = 0; ep0TxRem = 0;
+  mscNeedSector = false; uvcStreaming = false; uvcNeedPkt = false;
 }
 
-static void usbMscPoll(void) {
+static void usbPoll(void) {
   if (usbRunMode == USB_MSC && mscNeedSector) {
     mscNeedSector = false;
     mscBuildSector(curLba, sectorBuf);
     HAL_PCD_EP_Transmit(&hpcd, 0x81, sectorBuf, MSC_SECTOR_SIZE);
+  } else if (usbRunMode == USB_UVC && uvcStreaming && uvcNeedPkt) {
+    uvcNeedPkt = false;
+    uint16_t len = uvcBuildNextPacket();
+    HAL_PCD_EP_Transmit(&hpcd, 0x81, uvcPktBuf, len);
   }
-}
-
-static void usbCdcWriteBlocking(const uint8_t *data, uint32_t len) {
-  if (usbRunMode != USB_CDC || usbConfig != 1) return;
-  while (len > 0) {
-    uint32_t chunk = (len > 64U) ? 64U : len;
-    uint32_t t0 = millis();
-    while (cdcTxBusy && (millis() - t0 < 30U)) {}
-    if (cdcTxBusy) return;
-    memcpy(ep1InBuf, data, chunk);
-    cdcTxBusy = true;
-    HAL_PCD_EP_Transmit(&hpcd, 0x81, ep1InBuf, chunk);
-    data += chunk; len -= chunk;
-  }
-}
-
-static void usbCdcSendThermalFrame(const int16_t *tFixed768) {
-  static const uint8_t hdr[4] = {0xAA, 0x55, 0x01, 0x00};
-  usbCdcWriteBlocking(hdr, 4);
-  usbCdcWriteBlocking((const uint8_t *)tFixed768, 768U * 2U);
 }
