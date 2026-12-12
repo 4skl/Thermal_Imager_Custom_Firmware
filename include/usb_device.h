@@ -202,6 +202,12 @@ static uint16_t uvcBuildNextPacket(void) {
   return (uint16_t)(2U + pay);
 }
 
+static void uvcSendNextInIsr(PCD_HandleTypeDef *p) {
+  if (!uvcStreaming) return;
+  uint16_t len = uvcBuildNextPacket();
+  HAL_PCD_EP_Transmit(p, 0x81, uvcPktBuf, len);
+}
+
 // --- Virtual FAT16 ---
 static void mscBuildSector(uint32_t lba, uint8_t *buf) {
   memset(buf, 0, MSC_SECTOR_SIZE);
@@ -421,13 +427,13 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
         }
       }
       ep0Ack(); break;
-    case 0x0B: // SET_INTERFACE
-      if (usbRunMode == USB_UVC && wIdx == 1) {
-        uvcStreaming = (wVal == 1);
-        uvcBytePos = 0; uvcFid = 0; uvcCachedY = -1;
-        uvcNeedPkt = uvcStreaming;
-      }
-      ep0Ack(); break;
+      case 0x0B: // SET_INTERFACE
+        if (usbRunMode == USB_UVC && wIdx == 1) {
+          uvcStreaming = (wVal == 1);
+          uvcBytePos = 0; uvcFid = 0; uvcCachedY = -1;
+          if (uvcStreaming) uvcSendNextInIsr(p);
+        }
+        ep0Ack(); break;
     default: ep0Stall(); break;
   }
 }
@@ -440,7 +446,7 @@ extern "C" void HAL_PCD_DataInStageCallback(PCD_HandleTypeDef *p, uint8_t epnum)
   }
   if (epnum != 1) return;
   if (usbRunMode == USB_UVC) {
-    if (uvcStreaming) uvcNeedPkt = true;
+    uvcSendNextInIsr(p);
     return;
   }
   if (botState == BOT_DATA_IN) {
@@ -457,7 +463,7 @@ extern "C" void HAL_PCD_DataInStageCallback(PCD_HandleTypeDef *p, uint8_t epnum)
 }
 
 extern "C" void HAL_PCD_ISOINIncompleteCallback(PCD_HandleTypeDef *p, uint8_t epnum) {
-  if (usbRunMode == USB_UVC && epnum == 1 && uvcStreaming) uvcNeedPkt = true;
+  if (usbRunMode == USB_UVC && epnum == 1 && uvcStreaming) uvcSendNextInIsr(p);
 }
 
 extern "C" void HAL_PCD_DataOutStageCallback(PCD_HandleTypeDef *p, uint8_t epnum) {
