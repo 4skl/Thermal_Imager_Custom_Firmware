@@ -820,18 +820,18 @@ static void renderScreenScanline(uint16_t y, uint16_t *line, int32_t minFixed, i
   drawCrosshairScanline(y, line, 4 + 128, 24 + 96, 0xFFFF);
 
   char buf[24];
-  snprintf(buf, sizeof(buf), "CTR:%dC", ctrI);
+  snprintf(buf, sizeof(buf), "CTR:%dC  ", ctrI);
   drawTextScanline(y, line, 4, 8, buf, 0xFFFF);
   uint16_t batCol = (batPct >= 50U) ? 0x07E0U : ((batPct >= 20U) ? 0xFFE0U : 0xF800U);
-  snprintf(buf, sizeof(buf), "BAT:%u%%", (unsigned)batPct);
+  snprintf(buf, sizeof(buf), "BAT:%3u%% ", (unsigned)batPct);
   drawTextScanline(y, line, 120, 8, buf, batCol);
-  snprintf(buf, sizeof(buf), "IMG:%u", (unsigned)imgCnt);
+  snprintf(buf, sizeof(buf), "IMG:%u  ", (unsigned)imgCnt);
   drawTextScanline(y, line, 230, 8, buf, 0x07E0);
   snprintf(buf, sizeof(buf), "%3dC", maxI);
   drawTextScanline(y, line, 290, 24, buf, 0xF800);
   snprintf(buf, sizeof(buf), "%3dC", minI);
   drawTextScanline(y, line, 290, 208, buf, 0xF81F);
-  snprintf(buf, sizeof(buf), "MIN:%dC  MAX:%dC", minI, maxI);
+  snprintf(buf, sizeof(buf), "MIN:%dC  MAX:%dC   ", minI, maxI);
   drawTextScanline(y, line, 4, 224, buf, 0xFFFF);
 }
 
