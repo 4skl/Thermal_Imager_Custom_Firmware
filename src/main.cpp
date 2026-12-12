@@ -187,7 +187,7 @@ static inline float fastSqrtf(float x) {
   return y;
 }
 
-// ---------- Minimal 5x7 Font (includes 'D') ----------
+// ---------- Minimal 5x7 Font ----------
 static const uint8_t font5x7[][5] = {
   {0x00,0x00,0x00,0x00,0x00}, // 20
   {0x00,0x00,0x5F,0x00,0x00}, // 21
