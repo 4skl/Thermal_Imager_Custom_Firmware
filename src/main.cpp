@@ -54,11 +54,11 @@ volatile HAL_StatusTypeDef dbgPcdStartStatus = HAL_OK;
 #define MLX_TEMP_MIN          -40.0f
 #define MLX_TEMP_MAX          300.0f
 
-// XT25F128B geometry
+// XT25F128B geometry (57 * 4096 = 233,472 B per 320x240 24-bit BMP)
 #define FLASH_SECTOR_SIZE     4096U
-#define IMG_SLOT_SIZE         16384U
-#define IMG_DATA_OFFSET       65536U
-#define MAX_IMG_SLOTS         512U
+#define IMG_SLOT_SIZE         233472UL
+#define IMG_DATA_OFFSET       65536UL
+#define MAX_IMG_SLOTS         71U
 
 struct MlxCal {
   float kVdd, vdd25, kvPTAT, ktPTAT, vPTAT25, alphaPTAT;
@@ -84,7 +84,9 @@ static uint16_t i2cHighCycles = 80U;
 static uint16_t i2cLowCycles  = 40U;
 static bool mlxReady = false;
 static bool usbMode = false;
-static uint16_t nextImgSlot = 0;
+static uint16_t activeImgCount = 0;
+static uint8_t  imgSlotUsed[(MAX_IMG_SLOTS + 7U) / 8U];
+static volatile uint8_t imgPendingErase[(MAX_IMG_SLOTS + 7U) / 8U];
 static uint8_t lastSubpage = 2U;
 
 // Button state & debounce counters
@@ -147,6 +149,16 @@ static uint16_t adcReadCh(uint8_t ch) {
   ADC1->CR2 |= ADC_CR2_ADON | ADC_CR2_SWSTART;
   while (!(ADC1->SR & ADC_SR_EOC)) {}
   return (uint16_t)ADC1->DR;
+}
+
+static uint8_t readBatteryPct(void) {
+  uint32_t sum = 0;
+  for (uint8_t i = 0; i < 4U; ++i) sum += adcReadCh(0);
+  uint16_t raw = (uint16_t)(sum >> 2);
+  // Assuming 1:2 divider on PA0 (Vbat = 3.3V..4.2V -> 1.65V..2.10V -> ADC 2048..2606)
+  if (raw <= 2048U) return 0U;
+  if (raw >= 2606U) return 100U;
+  return (uint8_t)(((uint32_t)(raw - 2048U) * 100U) / (2606U - 2048U));
 }
 
 static uint8_t decodeLadderBtn(uint16_t v) {
@@ -610,19 +622,64 @@ static void flashProgramPage(uint32_t addr, const uint8_t *buf, uint32_t len) {
   flashWaitBusy();
 }
 
+bool imageSlotIsUsed(uint16_t slot) {
+  if (slot >= MAX_IMG_SLOTS) return false;
+  return (imgSlotUsed[slot >> 3] & (1U << (slot & 7U))) != 0;
+}
+
+void imageSlotMarkDeleted(uint16_t slot) {
+  if (slot >= MAX_IMG_SLOTS) return;
+  uint8_t mask = (uint8_t)(1U << (slot & 7U));
+  if (imgSlotUsed[slot >> 3] & mask) {
+    imgSlotUsed[slot >> 3] &= (uint8_t)~mask;
+    if (activeImgCount > 0U) activeImgCount--;
+    mscImageCount = activeImgCount;
+  }
+  imgPendingErase[slot >> 3] |= mask;
+}
+
+static void processPendingErases(void) {
+  for (uint16_t slot = 0; slot < MAX_IMG_SLOTS; ++slot) {
+    uint8_t mask = (uint8_t)(1U << (slot & 7U));
+    if (imgPendingErase[slot >> 3] & mask) {
+      uint32_t addr = IMG_DATA_OFFSET + (uint32_t)slot * IMG_SLOT_SIZE;
+      HAL_NVIC_DisableIRQ(USB_LP_CAN1_RX0_IRQn);
+      flashWaitBusy();
+      flashWriteEnable();
+      flashSelect(true);
+      spi1TxRx(0x20);
+      spi1TxRx((addr >> 16) & 0xFF);
+      spi1TxRx((addr >> 8) & 0xFF);
+      spi1TxRx(addr & 0xFF);
+      flashSelect(false);
+      imgPendingErase[slot >> 3] &= (uint8_t)~mask;
+      HAL_NVIC_EnableIRQ(USB_LP_CAN1_RX0_IRQn);
+    }
+  }
+}
+
 static uint16_t flashScanImageCount(void) {
+  memset(imgSlotUsed, 0, sizeof(imgSlotUsed));
+  memset((void *)imgPendingErase, 0, sizeof(imgPendingErase));
+  uint16_t count = 0;
   uint8_t sig[2];
   for (uint16_t slot = 0; slot < MAX_IMG_SLOTS; ++slot) {
     flashRead(IMG_DATA_OFFSET + (uint32_t)slot * IMG_SLOT_SIZE, sig, 2);
-    if (sig[0] != 'B' || sig[1] != 'M') return slot;
+    if (sig[0] == 'B' && sig[1] == 'M') {
+      imgSlotUsed[slot >> 3] |= (uint8_t)(1U << (slot & 7U));
+      count++;
+    }
   }
-  return MAX_IMG_SLOTS;
+  return count;
 }
 
 // ---------- LCD Helpers ----------
 static inline void writeBus(uint16_t val) {
   GPIOB->ODR = val;
   GPIOC->BRR = (1U << 15);
+  __NOP();
+  __NOP();
+  __NOP();
   GPIOC->BSRR = (1U << 15);
 }
 static void writeCmd(uint8_t cmd)   { GPIOA->BRR = (1U << 2); writeBus(cmd); }
@@ -695,38 +752,121 @@ static void drawVerticalGradientBar(void) {
   GPIOA->BSRR = (1U << 3);
 }
 
-// ---------- Fast Integer Save BMP (64x48, horizontally un-mirrored) ----------
-static void saveBmpToFlash(int32_t minFixed, int32_t spanFixed) {
-  if (nextImgSlot >= MAX_IMG_SLOTS) nextImgSlot = 0;
-  uint32_t baseAddr = IMG_DATA_OFFSET + (uint32_t)nextImgSlot * IMG_SLOT_SIZE;
+// ---------- Full-Screen 320x240 Save BMP ----------
+static void drawTextScanline(uint16_t y, uint16_t *line, uint16_t tx, uint16_t ty, const char *s, uint16_t fg) {
+  if (y < ty || y >= ty + 7U) return;
+  uint8_t row = (uint8_t)(y - ty);
+  while (*s) {
+    const uint8_t *glyph = font5x7[fontIndex(*s++)];
+    for (uint8_t col = 0; col < 5U; ++col) {
+      if ((glyph[col] >> row) & 1U) {
+        uint16_t px = tx + col;
+        if (px < LCD_W) line[px] = fg;
+      }
+    }
+    tx += 6U;
+  }
+}
+
+static void drawCrosshairScanline(uint16_t y, uint16_t *line, int cx, int cy, uint16_t color) {
+  if (cx < 4) cx = 4;
+  if (cy < 4) cy = 4;
+  if (cx > (int)LCD_W - 5) cx = (int)LCD_W - 5;
+  if (cy > (int)LCD_H - 5) cy = (int)LCD_H - 5;
+  if ((int)y == cy) {
+    for (int x = cx - 4; x <= cx + 4; ++x) line[x] = color;
+  } else if ((int)y >= cy - 4 && (int)y <= cy + 4) {
+    line[cx] = color;
+  }
+}
+
+static void renderScreenScanline(uint16_t y, uint16_t *line, int32_t minFixed, int32_t scaleQ8,
+                                 int minIdx, int maxIdx, int minI, int maxI, int ctrI,
+                                 uint16_t imgCnt, uint8_t batPct) {
+  memset(line, 0, LCD_W * sizeof(uint16_t));
+
+  if (y >= 24U && y < 216U) {
+    uint16_t syAbs = y - 24U;
+    int row = (int)(syAbs >> 3);
+    int sy  = (int)(syAbs & 7U);
+    int rNext = (row < 23) ? row + 1 : 23;
+    int wy0 = 8 - sy;
+    const int16_t *r0 = &tFixed[row * 32];
+    const int16_t *r1 = &tFixed[rNext * 32];
+    uint16_t px = 4U;
+    for (int col = 0; col < 32; ++col) {
+      int srcCol  = 31 - col;
+      int srcNext = (srcCol > 0) ? srcCol - 1 : 0;
+      int32_t v0 = (r0[srcCol]  * wy0 + r1[srcCol]  * sy) >> 3;
+      int32_t v1 = (r0[srcNext] * wy0 + r1[srcNext] * sy) >> 3;
+      int32_t idx0 = (v0 - minFixed) * scaleQ8;
+      int32_t idx1 = (v1 - minFixed) * scaleQ8;
+      int32_t dIdx = (idx1 - idx0) >> 3;
+      int32_t cIdx = idx0;
+      for (int sx = 0; sx < 8; ++sx) {
+        int32_t k = cIdx >> 8;
+        if (k < 0) k = 0; else if (k > 255) k = 255;
+        line[px++] = rgb565Lut[k];
+        cIdx += dIdx;
+      }
+    }
+
+    uint16_t barColor = rgb565Lut[(uint8_t)(255U - (syAbs * 255U) / 191U)];
+    for (uint16_t x = 270U; x <= 285U; ++x) line[x] = barColor;
+  }
+
+  drawCrosshairScanline(y, line, 4 + (31 - (maxIdx % 32)) * 8 + 4, 24 + (maxIdx / 32) * 8 + 4, 0xF800);
+  drawCrosshairScanline(y, line, 4 + (31 - (minIdx % 32)) * 8 + 4, 24 + (minIdx / 32) * 8 + 4, 0xF81F);
+  drawCrosshairScanline(y, line, 4 + 128, 24 + 96, 0xFFFF);
+
+  char buf[24];
+  snprintf(buf, sizeof(buf), "CTR:%dC", ctrI);
+  drawTextScanline(y, line, 4, 8, buf, 0xFFFF);
+  uint16_t batCol = (batPct >= 50U) ? 0x07E0U : ((batPct >= 20U) ? 0xFFE0U : 0xF800U);
+  snprintf(buf, sizeof(buf), "BAT:%u%%", (unsigned)batPct);
+  drawTextScanline(y, line, 120, 8, buf, batCol);
+  snprintf(buf, sizeof(buf), "IMG:%u", (unsigned)imgCnt);
+  drawTextScanline(y, line, 230, 8, buf, 0x07E0);
+  snprintf(buf, sizeof(buf), "%3dC", maxI);
+  drawTextScanline(y, line, 290, 24, buf, 0xF800);
+  snprintf(buf, sizeof(buf), "%3dC", minI);
+  drawTextScanline(y, line, 290, 208, buf, 0xF81F);
+  snprintf(buf, sizeof(buf), "MIN:%dC  MAX:%dC", minI, maxI);
+  drawTextScanline(y, line, 4, 224, buf, 0xFFFF);
+}
+
+static uint16_t findFreeImageSlot(void) {
+  for (uint16_t slot = 0; slot < MAX_IMG_SLOTS; ++slot) {
+    if (!imageSlotIsUsed(slot)) return slot;
+  }
+  return 0U;
+}
+
+static void saveBmpToFlash(int32_t minFixed, int32_t scaleQ8,
+                           int minIdx, int maxIdx, int minI, int maxI, int ctrI, uint8_t batPct) {
+  uint16_t slot = findFreeImageSlot();
+  uint32_t baseAddr = IMG_DATA_OFFSET + (uint32_t)slot * IMG_SLOT_SIZE;
   for (uint32_t off = 0; off < IMG_SLOT_SIZE; off += FLASH_SECTOR_SIZE) {
     flashEraseSector(baseAddr + off);
   }
 
   uint8_t page[256];
   memset(page, 0, sizeof(page));
-  uint32_t fileSize = 54U + 64U * 48U * 3U;
+  uint32_t fileSize = 54UL + (uint32_t)LCD_W * (uint32_t)LCD_H * 3UL;
   page[0] = 'B'; page[1] = 'M';
   memcpy(&page[2], &fileSize, 4);
   page[10] = 54; page[14] = 40;
-  page[18] = 64; page[22] = 48;
+  page[18] = (uint8_t)(LCD_W & 0xFFU); page[19] = (uint8_t)(LCD_W >> 8);
+  page[22] = (uint8_t)(LCD_H & 0xFFU); page[23] = (uint8_t)(LCD_H >> 8);
   page[26] = 1;  page[28] = 24;
 
-  int32_t scaleQ12 = (255L << 12) / spanFixed;
+  uint16_t line565[LCD_W];
   uint32_t writeAddr = baseAddr;
   uint32_t pIdx = 54;
-  for (int y = 47; y >= 0; --y) {
-    int y0 = y >> 1, y1 = (y0 < 23) ? y0 + 1 : 23, wy = y & 1;
-    const int16_t *r0 = &tFixed[y0 * 32], *r1 = &tFixed[y1 * 32];
-    for (int x = 0; x < 64; ++x) {
-      int mx = 63 - x;
-      int x0 = mx >> 1, x1 = (x0 < 31) ? x0 + 1 : 31, wx = mx & 1;
-      int32_t top = r0[x0] * (2 - wx) + r0[x1] * wx;
-      int32_t bot = r1[x0] * (2 - wx) + r1[x1] * wx;
-      int32_t val = (top * (2 - wy) + bot * wy) >> 2;
-      int32_t idx = ((val - minFixed) * scaleQ12) >> 12;
-      if (idx < 0) idx = 0; else if (idx > 255) idx = 255;
-      uint16_t c565 = rgb565Lut[idx];
+  for (int y = (int)LCD_H - 1; y >= 0; --y) {
+    renderScreenScanline((uint16_t)y, line565, minFixed, scaleQ8, minIdx, maxIdx, minI, maxI, ctrI, activeImgCount, batPct);
+    for (uint16_t x = 0; x < LCD_W; ++x) {
+      uint16_t c565 = line565[x];
       uint8_t bgr[3] = {
         (uint8_t)((c565 & 0x1F) << 3),
         (uint8_t)((c565 >> 3) & 0xFC),
@@ -743,7 +883,10 @@ static void saveBmpToFlash(int32_t minFixed, int32_t spanFixed) {
     }
   }
   if (pIdx > 0) flashProgramPage(writeAddr, page, pIdx);
-  nextImgSlot++;
+  if (!imageSlotIsUsed(slot)) {
+    imgSlotUsed[slot >> 3] |= (uint8_t)(1U << (slot & 7U));
+    activeImgCount++;
+  }
 }
 
 void setup() {
@@ -753,6 +896,7 @@ void setup() {
   __HAL_RCC_GPIOB_CLK_ENABLE();
   __HAL_RCC_GPIOC_CLK_ENABLE();
 
+  pinMode(PA0, INPUT_ANALOG);
   pinMode(PIN_BTN_LADDER, INPUT_ANALOG);
   adcInitRaw();
   delay(20);
@@ -784,7 +928,7 @@ void setup() {
   digitalWrite(FLASH_CS, HIGH);
   SPI.begin();
   flashReadId();
-  nextImgSlot = flashScanImageCount();
+  activeImgCount = flashScanImageCount();
 
   // Safe I2C speed for EEPROM read
   i2cHighCycles = 80U;
@@ -822,9 +966,10 @@ void loop() {
     fillRect(0, 0, LCD_W, LCD_H, 0x0000);
     if (usbMode) {
       drawText(100, 100, "USB MSC MODE", 0x07E0, 0x0000);
-      usbMscStart(nextImgSlot);
+      usbMscStart(activeImgCount);
     } else {
       usbMscStop();
+      processPendingErases();
       lastSubpage = 2U;
       drawVerticalGradientBar();
     }
@@ -832,6 +977,7 @@ void loop() {
   }
 
   if (usbMode) {
+    processPendingErases();
     char dbg[64];
     uint32_t sysMhz = HAL_RCC_GetSysClockFreq() / 1000000UL;
     snprintf(dbg, sizeof(dbg), "CLK:%luM O:%u C:%u U:%u  ",
@@ -841,17 +987,36 @@ void loop() {
              (unsigned)dbgClkUsbStatus);
     drawText(5, 5, dbg, 0xFFE0, 0x0000);
 
-    snprintf(dbg, sizeof(dbg), "PCD ST:%u IMG:%u   ",
+    snprintf(dbg, sizeof(dbg), "PCD:%u USBST:%u IMG:%u   ",
              (unsigned)hpcd.State,
+             (unsigned)mscStartStatus,
              (unsigned)mscImageCount);
-    drawText(5, 20, dbg, 0x07FF, 0x0000);
-
-    snprintf(dbg, sizeof(dbg), "USBST:%u", (unsigned)mscStartStatus);
-    drawText(5, 27, dbg, 0xFFE0, 0x0000);
+    drawText(5, 17, dbg, 0x07FF, 0x0000);
 
     volatile uint32_t *NVIC_ISER = (volatile uint32_t *)0xE000E100;
-    snprintf(dbg, sizeof(dbg), "IRQ20=%s", ((*NVIC_ISER & 0x00100000UL) ? "ON" : "OFF"));
-    drawText(5, 32, dbg, 0xFFE0, 0x0000);
+    uint32_t pa12Cfg = (GPIOA->CRH >> 16) & 0xFU;
+    uint8_t dp = (GPIOA->IDR & (1U << 12)) ? 1U : 0U;
+    uint8_t dm = (GPIOA->IDR & (1U << 11)) ? 1U : 0U;
+    snprintf(dbg, sizeof(dbg), "IRQ20:%s CRH12:%lX DP:%u DM:%u ",
+             ((*NVIC_ISER & 0x00100000UL) ? "ON" : "OFF"),
+             (unsigned long)pa12Cfg,
+             (unsigned)dp,
+             (unsigned)dm);
+    drawText(5, 29, dbg, 0xFFE0, 0x0000);
+
+    snprintf(dbg, sizeof(dbg), "RST:%lu STP:%lu CMD:%lu CFG:%u ",
+             (unsigned long)mscDbgResets,
+             (unsigned long)mscDbgSetups,
+             (unsigned long)mscDbgCmds,
+             (unsigned)mscDbgConfigured);
+    drawText(5, 41, dbg, 0x07E0, 0x0000);
+
+    snprintf(dbg, sizeof(dbg), "CNTR:%04X ISTR:%04X BLK:%lu ",
+             (unsigned)USB->CNTR,
+             (unsigned)USB->ISTR,
+             (unsigned long)mscDbgReadBlocks);
+    drawText(5, 53, dbg, 0xFFFF, 0x0000);
+
     delay(100);
     return;
   }
@@ -932,9 +1097,12 @@ void loop() {
 
   // Clean landscape HUD
   char buf[24];
+  uint8_t batPct = readBatteryPct();
+  uint16_t batCol = (batPct >= 50U) ? 0x07E0U : ((batPct >= 20U) ? 0xFFE0U : 0xF800U);
   int minI = (int)roundf(minT), maxI = (int)roundf(maxT), ctrI = (int)roundf(toGrid[12 * 32 + 16]);
   snprintf(buf, sizeof(buf), "CTR:%dC  ", ctrI); drawText(4,   8, buf, 0xFFFF, 0x0000);
-  snprintf(buf, sizeof(buf), "IMG:%u  ", (unsigned)nextImgSlot); drawText(230, 8, buf, 0x07E0, 0x0000);
+  snprintf(buf, sizeof(buf), "BAT:%3u%% ", (unsigned)batPct); drawText(120, 8, buf, batCol, 0x0000);
+  snprintf(buf, sizeof(buf), "IMG:%u  ", (unsigned)activeImgCount); drawText(230, 8, buf, 0x07E0, 0x0000);
   snprintf(buf, sizeof(buf), "%3dC", maxI); drawText(290, 24,  buf, 0xF800, 0x0000);
   snprintf(buf, sizeof(buf), "%3dC", minI); drawText(290, 208, buf, 0xF81F, 0x0000);
   snprintf(buf, sizeof(buf), "MIN:%dC  MAX:%dC   ", minI, maxI); drawText(4, 224, buf, 0xFFFF, 0x0000);
@@ -943,7 +1111,7 @@ void loop() {
     saveBtnLatched = false;
     btnDebCount = 0U;
     drawText(240, 224, "SAVE", 0x07E0, 0x0000);
-    saveBmpToFlash(minFixed, spanFixed);
+    saveBmpToFlash(minFixed, scaleQ8, minIdx, maxIdx, minI, maxI, ctrI, batPct);
     drawText(240, 224, "OK  ", 0x07E0, 0x0000);
   }
 }

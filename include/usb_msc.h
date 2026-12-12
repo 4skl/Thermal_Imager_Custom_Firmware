@@ -19,44 +19,46 @@
 #include <stdint.h>
 #include <string.h>
 
-// Provided by main.cpp: raw read of the XT25F128B
+// Provided by main.cpp: raw read of the XT25F128B & slot tracking
 extern void flashRead(uint32_t addr, uint8_t *buf, uint32_t len);
+extern bool imageSlotIsUsed(uint16_t slot);
+extern void imageSlotMarkDeleted(uint16_t slot);
 
 // ---------------------------------------------------------------------------
 //  Flash image layout (must match main.cpp: IMG_DATA_OFFSET / IMG_SLOT_SIZE)
 // ---------------------------------------------------------------------------
 #define MSC_IMG_DATA_OFFSET  65536UL
-#define MSC_IMG_SLOT_SIZE    16384UL
-#define MSC_BMP_FILE_SIZE    (54UL + 64UL * 48UL * 3UL)   // 9270 bytes
-#define MSC_MAX_IMAGES       511U                         // root dir: 512 entries - 1 volume label
+#define MSC_IMG_SLOT_SIZE    233472UL                      // 57 * 4096 B sectors
+#define MSC_BMP_FILE_SIZE    (54UL + 320UL * 240UL * 3UL)  // 230,454 bytes
+#define MSC_MAX_IMAGES       71U                           // (16 MB - 64 KB) / 233,472 B = 71 slots
 
 // ---------------------------------------------------------------------------
 //  Virtual FAT16 geometry
 //
 //  A volume is FAT16 only if it has >= 4085 clusters (otherwise every OS
-//  treats it as FAT12). 4 sectors/cluster over 32768 sectors -> 8167 clusters.
+//  treats it as FAT12). 4 sectors/cluster over 36864 sectors -> 9189 clusters.
 //
 //   LBA 0        boot sector
-//   LBA 1..32    FAT #1  (32 sectors)
-//   LBA 33..64   FAT #2  (copy)
-//   LBA 65..96   root directory (512 entries)
-//   LBA 97..     data, cluster 2 = LBA 97
+//   LBA 1..36    FAT #1  (36 sectors)
+//   LBA 37..72   FAT #2  (copy)
+//   LBA 73..104  root directory (512 entries)
+//   LBA 105..    data, cluster 2 = LBA 105
 //
-//  Each 16 KB flash slot = 8 clusters; a BMP (9270 B) uses the first 5 of them.
-//  File i starts at cluster 2 + 8*i = LBA 97 + 32*i.
+//  Each 228 KB flash slot = 114 clusters (456 sectors); a BMP (230,454 B) uses 113 clusters.
+//  File i starts at cluster 2 + 114*i = LBA 105 + 456*i.
 // ---------------------------------------------------------------------------
 #define MSC_SECTOR_SIZE       512U
-#define MSC_TOTAL_SECTORS     32768UL
+#define MSC_TOTAL_SECTORS     36864UL
 #define MSC_SEC_PER_CLUS      4U
-#define MSC_FAT_SECTORS       32U
+#define MSC_FAT_SECTORS       36U
 #define MSC_FAT1_LBA          1UL
 #define MSC_FAT2_LBA          (MSC_FAT1_LBA + MSC_FAT_SECTORS)
-#define MSC_ROOT_LBA          (MSC_FAT2_LBA + MSC_FAT_SECTORS)      // 65
+#define MSC_ROOT_LBA          (MSC_FAT2_LBA + MSC_FAT_SECTORS)      // 73
 #define MSC_ROOT_SECTORS      32UL
-#define MSC_DATA_LBA          (MSC_ROOT_LBA + MSC_ROOT_SECTORS)     // 97
-#define MSC_CLUS_PER_SLOT     (MSC_IMG_SLOT_SIZE / (MSC_SEC_PER_CLUS * MSC_SECTOR_SIZE))      // 8
-#define MSC_CLUS_PER_FILE     5U
-#define MSC_SECTORS_PER_SLOT  (MSC_IMG_SLOT_SIZE / MSC_SECTOR_SIZE)                           // 32
+#define MSC_DATA_LBA          (MSC_ROOT_LBA + MSC_ROOT_SECTORS)     // 105
+#define MSC_CLUS_PER_SLOT     (MSC_IMG_SLOT_SIZE / (MSC_SEC_PER_CLUS * MSC_SECTOR_SIZE))      // 114
+#define MSC_CLUS_PER_FILE     113U
+#define MSC_SECTORS_PER_SLOT  (MSC_IMG_SLOT_SIZE / MSC_SECTOR_SIZE)                           // 456
 
 static_assert(MSC_BMP_FILE_SIZE <= MSC_CLUS_PER_FILE * MSC_SEC_PER_CLUS * MSC_SECTOR_SIZE, "BMP does not fit its clusters");
 static_assert(MSC_CLUS_PER_FILE <= MSC_CLUS_PER_SLOT, "file larger than slot");
@@ -79,8 +81,13 @@ static_assert(MSC_CLUS_PER_FILE <= MSC_CLUS_PER_SLOT, "file larger than slot");
 #else
   // Fixed external 1.5k to 3V3: pulling D+ low emulates an unplug.
   static inline void mscPullup(bool on) {
-    if (on) { pinMode(PA12, INPUT); }
-    else    { pinMode(PA12, OUTPUT); digitalWrite(PA12, LOW); }
+    if (on) {
+      pinMode(PA11, INPUT);
+      pinMode(PA12, INPUT);
+    } else {
+      pinMode(PA12, OUTPUT);
+      digitalWrite(PA12, LOW);
+    }
   }
 #endif
 
@@ -100,7 +107,7 @@ static volatile uint8_t  mscDbgLastCmd = 0;
 static volatile bool     mscDbgConfigured = false;
 static volatile uint8_t  mscStartStatus = 0;   // 0 ok, 1 unsupported sysclk, 2 clock not HSE-PLL (warning), 3 HAL init failed
 
-enum BotState : uint8_t { BOT_IDLE, BOT_DATA_IN, BOT_CSW, BOT_STALLED, BOT_FATAL };
+enum BotState : uint8_t { BOT_IDLE, BOT_DATA_IN, BOT_DATA_OUT, BOT_CSW, BOT_STALLED, BOT_FATAL };
 static volatile BotState botState = BOT_IDLE;
 
 static uint8_t  ep1OutBuf[64];
@@ -112,7 +119,8 @@ static uint8_t  ep0Buf[4];
 static uint32_t cbwTag = 0, cbwDataLen = 0, sentBytes = 0;
 static bool     cbwDirIn = true;
 static bool     readActive = false;
-static uint32_t curLba = 0, remBlocks = 0;
+static bool     writeActive = false;
+static uint32_t curLba = 0, remBlocks = 0, writeOffset = 0;
 static uint8_t  stalledEp = 0;
 static uint8_t  usbConfig = 0;
 static uint8_t  senseKey = 0, senseAsc = 0, senseAscq = 0;
@@ -163,7 +171,7 @@ static void mscBuildSector(uint32_t lba, uint8_t *buf) {
       else {
         uint32_t slot = (c - 2U) / MSC_CLUS_PER_SLOT;
         uint32_t w    = (c - 2U) % MSC_CLUS_PER_SLOT;
-        if (slot < mscImageCount) {
+        if (slot < MSC_MAX_IMAGES && imageSlotIsUsed((uint16_t)slot)) {
           if (w + 1U < MSC_CLUS_PER_FILE) v = (uint16_t)(c + 1U);   // next cluster of the chain
           else if (w + 1U == MSC_CLUS_PER_FILE) v = 0xFFFF;         // end of chain
         }
@@ -184,13 +192,17 @@ static void mscBuildSector(uint32_t lba, uint8_t *buf) {
         continue;
       }
       uint32_t idx = e - 1U;
-      if (idx >= mscImageCount) break;
+      if (idx >= MSC_MAX_IMAGES) break;
+      if (!imageSlotIsUsed((uint16_t)idx)) {
+        p[0] = 0xE5;                                // deleted/free slot; keep scanning
+        continue;
+      }
       p[0] = 'I'; p[1] = 'M'; p[2] = 'G'; p[3] = '_';
       p[4] = (uint8_t)('0' + (idx / 100U) % 10U);
       p[5] = (uint8_t)('0' + (idx / 10U) % 10U);
       p[6] = (uint8_t)('0' + (idx % 10U));
       p[7] = ' '; p[8] = 'B'; p[9] = 'M'; p[10] = 'P';
-      p[11] = 0x21;                                 // read-only + archive
+      p[11] = 0x20;                                 // archive (writable/deletable)
       mscPut16(&p[14], MSC_FAT_TIME); mscPut16(&p[16], MSC_FAT_DATE);
       mscPut16(&p[18], MSC_FAT_DATE);
       mscPut16(&p[22], MSC_FAT_TIME); mscPut16(&p[24], MSC_FAT_DATE);
@@ -202,10 +214,26 @@ static void mscBuildSector(uint32_t lba, uint8_t *buf) {
     uint32_t rel  = lba - MSC_DATA_LBA;
     uint32_t slot = rel / MSC_SECTORS_PER_SLOT;
     uint32_t off  = (rel % MSC_SECTORS_PER_SLOT) * MSC_SECTOR_SIZE;
-    if (slot < mscImageCount && off < MSC_BMP_FILE_SIZE) {
+    if (slot < MSC_MAX_IMAGES && imageSlotIsUsed((uint16_t)slot) && off < MSC_BMP_FILE_SIZE) {
       uint32_t n = MSC_BMP_FILE_SIZE - off;
       if (n > MSC_SECTOR_SIZE) n = MSC_SECTOR_SIZE;
       flashRead(MSC_IMG_DATA_OFFSET + slot * MSC_IMG_SLOT_SIZE + off, buf, n);
+    }
+  }
+}
+
+static void mscProcessWriteSector(uint32_t lba, const uint8_t *buf) {
+  if (lba >= MSC_ROOT_LBA && lba < MSC_DATA_LBA) {
+    uint32_t baseEntry = (lba - MSC_ROOT_LBA) * 16U;
+    for (uint32_t i = 0; i < 16U; ++i) {
+      uint32_t e = baseEntry + i;
+      if (e == 0) continue;
+      uint32_t idx = e - 1U;
+      if (idx >= MSC_MAX_IMAGES) break;
+      const uint8_t *p = &buf[i * 32U];
+      if (imageSlotIsUsed((uint16_t)idx) && (p[0] == 0xE5 || p[0] == 0x00)) {
+        imageSlotMarkDeleted((uint16_t)idx);
+      }
     }
   }
 }
@@ -220,7 +248,7 @@ static const uint8_t usbDevDesc[18] = {
 };
 
 static const uint8_t usbCfgDesc[32] = {
-  0x20, 0x02, 0x20, 0x00, 0x01, 0x01, 0x00, 0x80, 0x32, // config: 1 interface, bus powered, 50 mA
+  0x09, 0x02, 0x20, 0x00, 0x01, 0x01, 0x00, 0x80, 0x32, // config: bLength=9, wTotalLength=32, 1 interface, bus powered, 100 mA
   0x09, 0x04, 0x00, 0x00, 0x02, 0x08, 0x06, 0x50, 0x00, // interface: MSC(0x08), SCSI transparent(0x06), BOT(0x50), iInterface=0
   0x07, 0x05, 0x81, 0x02, 0x40, 0x00, 0x00,                   // EP1 IN  bulk 64
   0x07, 0x05, 0x01, 0x02, 0x40, 0x00, 0x00                    // EP1 OUT bulk 64
@@ -272,6 +300,7 @@ static void mscFail(uint8_t key, uint8_t asc, uint8_t ascq) {
   senseKey = key; senseAsc = asc; senseAscq = ascq;
   sentBytes = 0;
   readActive = false;
+  writeActive = false;
   if (cbwDataLen == 0) { mscSendCsw(1); return; }
   stalledEp = cbwDirIn ? 0x81 : 0x01;
   botState = BOT_STALLED;
@@ -308,6 +337,16 @@ static void mscStartRead(uint32_t lba, uint32_t blocks) {
   HAL_PCD_EP_Transmit(&hpcd, 0x81, sectorBuf, MSC_SECTOR_SIZE);     // HAL splits it into 64-byte packets
 }
 
+static void mscStartWrite(uint32_t lba, uint32_t blocks) {
+  if (blocks == 0) { mscSendCsw(0); return; }
+  if (lba >= MSC_TOTAL_SECTORS || blocks > MSC_TOTAL_SECTORS - lba) { mscFail(0x05, 0x21, 0x00); return; }
+  if (cbwDirIn || cbwDataLen != blocks * MSC_SECTOR_SIZE) { mscFail(0x05, 0x24, 0x00); return; }
+  curLba = lba; remBlocks = blocks; writeOffset = 0;
+  writeActive = true;
+  botState = BOT_DATA_OUT;
+  HAL_PCD_EP_Receive(&hpcd, 0x01, ep1OutBuf, 64);
+}
+
 static void mscHandleCbw(const uint8_t *cbw, uint32_t len) {
   if (len != 31 || memcmp(cbw, "USBC", 4) != 0) { mscFatal(); return; }
   cbwTag = mscGet32(&cbw[4]);
@@ -319,6 +358,7 @@ static void mscHandleCbw(const uint8_t *cbw, uint32_t len) {
   const uint8_t *cb = &cbw[15];
   sentBytes = 0;
   readActive = false;
+  writeActive = false;
   mscDbgCmds++;
   mscDbgLastCmd = cb[0];
 
@@ -371,14 +411,14 @@ static void mscHandleCbw(const uint8_t *cbw, uint32_t len) {
       break;
     }
 
-    case 0x1A: { // MODE SENSE(6): header only, write protected
-      static const uint8_t ms[4] = {0x03, 0x00, 0x80, 0x00};
+    case 0x1A: { // MODE SENSE(6): header only, writable
+      static const uint8_t ms[4] = {0x03, 0x00, 0x00, 0x00};
       mscSendData(ms, sizeof(ms), cb[4]);
       break;
     }
 
     case 0x5A: { // MODE SENSE(10)
-      static const uint8_t ms[8] = {0x00, 0x06, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00};
+      static const uint8_t ms[8] = {0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
       mscSendData(ms, sizeof(ms), ((uint32_t)cb[7] << 8) | cb[8]);
       break;
     }
@@ -392,9 +432,15 @@ static void mscHandleCbw(const uint8_t *cbw, uint32_t len) {
       break;
 
     case 0x2A:   // WRITE(10)
+      mscStartWrite(mscGet32BE(&cb[2]), ((uint32_t)cb[7] << 8) | cb[8]);
+      break;
+
     case 0xAA:   // WRITE(12)
+      mscStartWrite(mscGet32BE(&cb[2]), mscGet32BE(&cb[6]));
+      break;
+
     case 0x04:   // FORMAT UNIT
-      mscFail(0x07, 0x27, 0x00);                                     // DATA PROTECT / WRITE PROTECTED
+      mscSendCsw(0);
       break;
 
     default:
@@ -569,8 +615,27 @@ extern "C" void HAL_PCD_DataInStageCallback(PCD_HandleTypeDef *p, uint8_t epnum)
 
 extern "C" void HAL_PCD_DataOutStageCallback(PCD_HandleTypeDef *p, uint8_t epnum) {
   if (epnum != 1) return;
+  uint32_t rxLen = HAL_PCD_EP_GetRxCount(p, 0x01);
   if (botState == BOT_IDLE) {
-    mscHandleCbw(ep1OutBuf, HAL_PCD_EP_GetRxCount(p, 0x01));
+    mscHandleCbw(ep1OutBuf, rxLen);
+  } else if (botState == BOT_DATA_OUT && writeActive) {
+    uint32_t space = MSC_SECTOR_SIZE - writeOffset;
+    uint32_t copyN = (rxLen > space) ? space : rxLen;
+    memcpy(sectorBuf + writeOffset, ep1OutBuf, copyN);
+    writeOffset += copyN;
+    sentBytes += copyN;
+    if (writeOffset >= MSC_SECTOR_SIZE) {
+      mscProcessWriteSector(curLba, sectorBuf);
+      writeOffset = 0;
+      curLba++;
+      remBlocks--;
+    }
+    if (remBlocks > 0) {
+      HAL_PCD_EP_Receive(p, 0x01, ep1OutBuf, 64);
+    } else {
+      writeActive = false;
+      mscSendCsw(0);
+    }
   }
   // anything else (stray data while halted) is dropped; the pipe is re-armed by the halt/reset handling
 }
@@ -616,6 +681,11 @@ static bool usbMscStart(uint16_t imageCount) {
   delay(150);
 
   __HAL_RCC_USB_CLK_ENABLE();
+  __HAL_RCC_USB_FORCE_RESET();
+  delayMicroseconds(5);
+  __HAL_RCC_USB_RELEASE_RESET();
+  delayMicroseconds(5);
+
   memset(&hpcd, 0, sizeof(hpcd));
   hpcd.Instance = USB;
   hpcd.Init.dev_endpoints = 8;
@@ -626,6 +696,7 @@ static bool usbMscStart(uint16_t imageCount) {
   hpcd.Init.battery_charging_enable = DISABLE;
   if (HAL_PCD_Init(&hpcd) != HAL_OK) {
     __HAL_RCC_USB_CLK_DISABLE();
+    mscPullup(true);
     mscStartStatus = 3;
     return false;
   }
