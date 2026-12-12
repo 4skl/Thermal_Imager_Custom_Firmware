@@ -3,6 +3,14 @@
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
+
+// Clock & PCD status globals visible to usb_msc.h if declared extern there
+volatile HAL_StatusTypeDef dbgClkOscStatus  = HAL_OK;
+volatile HAL_StatusTypeDef dbgClkSysStatus  = HAL_OK;
+volatile HAL_StatusTypeDef dbgClkUsbStatus  = HAL_OK;
+volatile HAL_StatusTypeDef dbgPcdInitStatus = HAL_OK;
+volatile HAL_StatusTypeDef dbgPcdStartStatus = HAL_OK;
+
 #include "usb_msc.h"
 
 // LCD pins
@@ -103,7 +111,7 @@ extern "C" void SystemClock_Config(void) {
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
   RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
   RCC_OscInitStruct.PLL.PLLMUL = RCC_PLL_MUL9; // 8 MHz * 9 = 72 MHz (use MUL6 for 12 MHz crystal)
-  HAL_RCC_OscConfig(&RCC_OscInitStruct);
+  dbgClkOscStatus = HAL_RCC_OscConfig(&RCC_OscInitStruct);
 
   RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK
                               | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
@@ -111,11 +119,11 @@ extern "C" void SystemClock_Config(void) {
   RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
   RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
   RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
-  HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2);
+  dbgClkSysStatus = HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2);
 
   PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_USB;
   PeriphClkInit.UsbClockSelection = RCC_USBCLKSOURCE_PLL_DIV1_5; // 72 / 1.5 = 48 MHz
-  HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit);
+  dbgClkUsbStatus = HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit);
 }
 
 // ---------- Direct-Register ADC1 ----------
@@ -753,7 +761,7 @@ void loop() {
     usbMode = !usbMode;
     fillRect(0, 0, LCD_W, LCD_H, 0x0000);
     if (usbMode) {
-      drawText(100, 110, "USB MSC MODE", 0x07E0, 0x0000);
+      drawText(100, 100, "USB MSC MODE", 0x07E0, 0x0000);
       usbMscStart(nextImgSlot);
     } else {
       usbMscStop();
@@ -764,7 +772,20 @@ void loop() {
   }
 
   if (usbMode) {
-    delay(15);
+    char dbg[36];
+    uint32_t sysMhz = HAL_RCC_GetSysClockFreq() / 1000000UL;
+    snprintf(dbg, sizeof(dbg), "CLK:%luM O:%u C:%u U:%u  ",
+             (unsigned long)sysMhz,
+             (unsigned)dbgClkOscStatus,
+             (unsigned)dbgClkSysStatus,
+             (unsigned)dbgClkUsbStatus);
+    drawText(30, 125, dbg, 0xFFE0, 0x0000);
+
+    snprintf(dbg, sizeof(dbg), "PCD ST:%u IMG:%u   ",
+             (unsigned)hpcd.State,
+             (unsigned)mscImageCount);
+    drawText(30, 140, dbg, 0x07FF, 0x0000);
+    delay(100);
     return;
   }
   if (!mlxReady) {

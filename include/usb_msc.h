@@ -214,18 +214,16 @@ static void mscBuildSector(uint32_t lba, uint8_t *buf) {
 //  USB descriptors (Full speed, 1 interface: MSC / SCSI / Bulk-Only)
 // ---------------------------------------------------------------------------
 static const uint8_t usbDevDesc[18] = {
-  18, 0x01, 0x00, 0x02,          // bcdUSB 2.00
-  0x00, 0x00, 0x00, 64,          // class in interface, EP0 = 64
-  0x83, 0x04, 0x20, 0x57,        // VID 0x0483, PID 0x5720
-  0x00, 0x01,                    // bcdDevice 1.00
-  1, 2, 3, 1                     // iManufacturer, iProduct, iSerial, 1 config
+  0x12, 0x01, 0x00, 0x02, 0x02, 0x02, 0x00, 0x40, // bLength=18, bType=Device, bcdUSB=2.00, class=2(MSC), subclass=2, maxPacket=64
+  0x83, 0x04, 0x20, 0x57, 0x00, 0x01, 0x01, 0x02, // VID=0x0483, PID=0x5720, bcdDevice=1.00, iMfc=1, iProd=2
+  0x03, 0x01                                   // iSerial=3, bNumConfigs=1
 };
 
 static const uint8_t usbCfgDesc[32] = {
-  9, 0x02, 32, 0, 1, 1, 0, 0x80, 50,                // config: 1 interface, bus powered, 100 mA
-  9, 0x04, 0, 0, 2, 0x08, 0x06, 0x50, 0,            // interface: MSC, SCSI transparent, BOT
-  7, 0x05, 0x81, 0x02, 64, 0, 0,                    // EP1 IN  bulk 64
-  7, 0x05, 0x01, 0x02, 64, 0, 0                     // EP1 OUT bulk 64
+  0x20, 0x02, 0x20, 0x00, 0x01, 0x01, 0x00, 0x80, 0x32, // config: 1 interface, bus powered, 50 mA
+  0x09, 0x04, 0x00, 0x00, 0x02, 0x08, 0x06, 0x50, 0x05, // interface: MSC(0x08), SCSI transparent(0x06), BOT(0x50), iInterface=5
+  0x07, 0x05, 0x81, 0x02, 0x40, 0x00, 0x00,                   // EP1 IN  bulk 64
+  0x07, 0x05, 0x01, 0x02, 0x40, 0x00, 0x00                    // EP1 OUT bulk 64
 };
 
 static const uint8_t usbStrLang[4]  = {4, 0x03, 0x09, 0x04};
