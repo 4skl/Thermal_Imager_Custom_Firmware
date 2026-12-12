@@ -80,7 +80,7 @@ static volatile bool uvcNeedPkt = false;
 static uint8_t uvcPktBuf[UVC_PKT_MAX];
 static uint32_t uvcBytePos = 0;
 static uint8_t uvcFid = 0;
-static uint8_t uvcProbe[26] = {
+static uint8_t uvcProbe[34] = {
   0x00, 0x00,             // bmHint
   0x01,                   // bFormatIndex
   0x01,                   // bFrameIndex
@@ -91,7 +91,10 @@ static uint8_t uvcProbe[26] = {
   0x00, 0x00,             // wCompWindowSize
   0x00, 0x00,             // wDelay
   0x00, 0x60, 0x00, 0x00, // dwMaxVideoFrameSize = 24576
-  UVC_PKT_MAX, 0x00, 0x00, 0x00 // dwMaxPayloadTransferSize = 158
+  UVC_PKT_MAX, 0x00, 0x00, 0x00, // dwMaxPayloadTransferSize = 158
+  0x00, 0x6C, 0xDC, 0x02, // dwClockFrequency (48 MHz)
+  0x00,                   // bmFramingInfo
+  0x00, 0x00, 0x00        // bPreferedVersion, bMinVersion, bMaxVersion
 };
 
 static inline void uPut16(uint8_t *p, uint16_t v) { p[0] = v; p[1] = v >> 8; }
@@ -372,19 +375,19 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
         HAL_PCD_EP_ClrStall(p, 0x81); HAL_PCD_EP_ClrStall(p, 0x01);
         HAL_PCD_EP_Receive(p, 0x01, ep1OutBuf, 64); ep0Ack();
       } else ep0Stall();
-    } else if (usbRunMode == USB_UVC) {
-      if ((wIdx & 0xFF) == 1 && ((wVal >> 8) == 1 || (wVal >> 8) == 2)) {
-        if (bReq == 0x01) { // SET_CUR (Probe/Commit)
-          HAL_PCD_EP_Receive(p, 0x00, uvcProbe, (wLen > 26U) ? 26U : wLen);
-        } else if (bReq == 0x81 || bReq == 0x82 || bReq == 0x83 || bReq == 0x87) { // GET_CUR/MIN/MAX/DEF
-          ep0Send(uvcProbe, 26, wLen);
-        } else if (bReq == 0x85) { // GET_LEN
-          ep0Buf[0] = 26; ep0Buf[1] = 0; ep0Send(ep0Buf, 2, wLen);
-        } else if (bReq == 0x86) { // GET_INFO
-          ep0Buf[0] = 0x03; ep0Send(ep0Buf, 1, wLen);
+      } else if (usbRunMode == USB_UVC) {
+        if ((wIdx & 0xFF) == 1 && ((wVal >> 8) == 1 || (wVal >> 8) == 2)) {
+          if (bReq == 0x01) { // SET_CUR (Probe/Commit)
+            HAL_PCD_EP_Receive(p, 0x00, uvcProbe, (wLen > 34U) ? 34U : wLen);
+          } else if (bReq == 0x81 || bReq == 0x82 || bReq == 0x83 || bReq == 0x87) { // GET_CUR/MIN/MAX/DEF
+            ep0Send(uvcProbe, 34, wLen);
+          } else if (bReq == 0x85) { // GET_LEN
+            ep0Buf[0] = 34; ep0Buf[1] = 0; ep0Send(ep0Buf, 2, wLen);
+          } else if (bReq == 0x86) { // GET_INFO
+            ep0Buf[0] = 0x03; ep0Send(ep0Buf, 1, wLen);
+          } else ep0Stall();
         } else ep0Stall();
-      } else ep0Stall();
-    }
+      }
     return;
   }
   if ((bmReq & 0x60) != 0x00) { ep0Stall(); return; }
