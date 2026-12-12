@@ -218,7 +218,10 @@ static const uint8_t font5x7[][5] = {
   {0x1F,0x20,0x40,0x20,0x1F}, // 26: V
   {0x00,0x36,0x36,0x00,0x00}, // 27: :
   {0x7F,0x41,0x41,0x22,0x1C}, // 28: D
-  {0x00,0x00,0x00,0x00,0x00}  // 29: space
+  {0x00,0x00,0x00,0x00,0x00}, // 29: space
+  {0x7f,0x40,0x40,0x40,0x40}, // 30: L
+  {0x7f,0x11,0x11,0x00,0x00}, // 31: P
+  {0x3e,0x41,0x49,0x59,0x38}  // 32: G
 };
 
 static int fontIndex(char ch) {
@@ -228,7 +231,7 @@ static int fontIndex(char ch) {
     case 'I': return 14; case 'N': return 15; case 'A': return 16; case 'X': return 17;
     case 'U': return 18; case 'S': return 19; case 'B': return 20; case 'E': return 21;
     case 'R': return 22; case 'O': return 23; case 'K': return 24; case 'T': return 25;
-    case 'V': return 26; case ':': return 27; case 'D': return 28; default: return 29;
+    case 'V': return 26; case ':': return 27; case 'D': return 28; case 'L': return 30; case 'P': return 31; case 'G': return 32; default: return 29;
   }
 }
 
@@ -779,12 +782,12 @@ void loop() {
              (unsigned)dbgClkOscStatus,
              (unsigned)dbgClkSysStatus,
              (unsigned)dbgClkUsbStatus);
-    drawText(30, 125, dbg, 0xFFE0, 0x0000);
+    drawText(5, 5, dbg, 0xFFE0, 0x0000);
 
     snprintf(dbg, sizeof(dbg), "PCD ST:%u IMG:%u   ",
              (unsigned)hpcd.State,
              (unsigned)mscImageCount);
-    drawText(30, 140, dbg, 0x07FF, 0x0000);
+    drawText(5, 20, dbg, 0x07FF, 0x0000);
     delay(100);
     return;
   }
