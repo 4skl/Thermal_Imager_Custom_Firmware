@@ -598,6 +598,7 @@ static uint8_t mscSetupUsbClock(void) {
 
 static bool usbMscStart(uint16_t imageCount) {
   if (mscActive) return true;
+  mscStartStatus = 0xFF;   // sentinel: start attempted but status not yet set
   mscImageCount = (imageCount > MSC_MAX_IMAGES) ? MSC_MAX_IMAGES : imageCount;
   mscDbgResets = mscDbgSetups = mscDbgCmds = mscDbgReadBlocks = 0;
   mscDbgLastCmd = 0;
