@@ -26,7 +26,7 @@
 #define FLASH_CS          PA4
 #define FLASH_SECTOR_SIZE 4096U
 #define CFG_FLASH_ADDR    0x000000UL
-#define CFG_MAGIC         0x54485232UL
+#define CFG_MAGIC         0x54485233UL
 #define IMG_SLOT_SIZE     233472UL
 #define IMG_DATA_OFFSET   65536UL
 #define MAX_IMG_SLOTS     71U
@@ -52,7 +52,7 @@
 
 struct Settings {
   uint32_t magic;
-  uint8_t refreshRate;   // 0:0.5Hz 1:1Hz 2:2Hz 3:4Hz 4:8Hz 5:16Hz 6:32Hz
+  uint8_t refreshRate;   // 0:0.5Hz 1:1Hz 2:2Hz 3:4Hz 4:8Hz 5:16Hz 6:32Hz 7:64Hz
   uint8_t resolution;    // 0:16b 1:17b 2:18b 3:19b
   uint8_t crosshairMode; // 0:ALL 1:CTR 2:MIN/MAX 3:OFF
   uint8_t palette;       // 0:Rainbow 1:Ironbow 2:WhiteHot 3:Lava
@@ -64,6 +64,7 @@ struct Settings {
   uint8_t scaleLocked;   // 0:Auto 1:Locked
   uint8_t denoise;       // 0:Off 1:On (default 1)
   uint8_t uvcFlip;       // 0:Normal 1:Mirror (default 0)
+  uint8_t uvcLowRes;     // 0:320x240 1fps 1:160x120 4fps (default 0)
   uint16_t checksum;
 };
 
@@ -117,7 +118,7 @@ static uint32_t btnDownMs = 0;
 static bool btnLongFired = false;
 static BtnEvent pendingEv = EV_NONE;
 
-static const char * const RR_STR[]    = {"0.5Hz","1Hz","2Hz","4Hz","8Hz","16Hz","32Hz"};
+static const char * const RR_STR[]    = {"0.5Hz","1Hz","2Hz","4Hz","8Hz","16Hz","32Hz","64Hz"};
 static const char * const RES_STR[]   = {"16-bit","17-bit","18-bit","19-bit"};
 static const char * const RES_SHORT[] = {"16b","17b","18b","19b"};
 static const char * const XH_STR[]    = {"ALL","CENTER","MIN/MAX","OFF"};
@@ -366,7 +367,7 @@ static bool mlxExtractCal(const uint16_t *ee, MlxCal *c) {
 
 static bool mlxWaitAndReadSubpage(uint8_t *outSubpage) {
   uint16_t status = 0;
-  for (int attempt = 0; attempt < 400; ++attempt) {
+  for (int attempt = 0; attempt < 600; ++attempt) {
     pollButtons();
     if (pendingEv != EV_NONE) return false;
     if (mlxReadWords(MLX_STATUS_REG, 1, &status) == 0 && status != 0xFFFFU && (status & MLX_STATUS_DATA_READY)) {
@@ -375,7 +376,7 @@ static bool mlxWaitAndReadSubpage(uint8_t *outSubpage) {
       mlxWriteWord(MLX_STATUS_REG, (uint16_t)(status & ~MLX_STATUS_DATA_READY));
       return true;
     }
-    for (volatile uint32_t d = 0; d < 12000UL; ++d) __NOP();
+    for (volatile uint32_t d = 0; d < 2000UL; ++d) __NOP();
   }
   return false;
 }
@@ -474,7 +475,7 @@ static void commitThermalFrame(void) {
   char u = unitChar();
   snprintf(hudCtr,   sizeof(hudCtr),   "CTR:%3d%c ", uvcCtrI, u);
   snprintf(hudParam, sizeof(hudParam), "%s %s E:%u%% %s%s  ",
-           RR_STR[cfg.refreshRate % 7], RES_SHORT[cfg.resolution % 4],
+           RR_STR[cfg.refreshRate % 8], RES_SHORT[cfg.resolution % 4],
            cfg.emissivityPct, PAL_SHORT[cfg.palette % 4], cfg.scaleLocked ? " LCK" : "");
   snprintf(hudBat,   sizeof(hudBat),   "BAT:%3u%% ", uvcBatPct);
   snprintf(hudImg,   sizeof(hudImg),   "IMG:%2u  ",  activeImgCount);
@@ -551,7 +552,7 @@ static void loadSettings(void) {
     cfg.magic = CFG_MAGIC; cfg.refreshRate = 3; cfg.resolution = 2; cfg.crosshairMode = 0;
     cfg.palette = 0; cfg.unitF = 0; cfg.rotation = 0; cfg.hudMode = 0;
     cfg.emissivityPct = 95; cfg.usbDefault = 0; cfg.scaleLocked = 0;
-    cfg.denoise = 1; cfg.uvcFlip = 0;
+    cfg.denoise = 1; cfg.uvcFlip = 0; cfg.uvcLowRes = 0;
     cfg.checksum = calcCfgCrc(&cfg);
   }
 }
@@ -628,14 +629,14 @@ static void drawVerticalGradientBar(void) {
   GPIOA->BSRR = (1U << 3);
 }
 
-// ---------- Shared Full-UI Scanline Renderer (ISR-Safe: No snprintf) ----------
-static void drawTextScanline(uint16_t y, uint16_t *line, uint16_t tx, uint16_t ty, const char *s, uint16_t fg) {
+// ---------- Shared Full-UI Scanline Renderers (ISR-Safe: No snprintf) ----------
+static void drawTextScanline(uint16_t y, uint16_t *line, uint16_t tx, uint16_t ty, const char *s, uint16_t fg, uint16_t maxW) {
   if (y < ty || y >= ty + 7U) return;
   uint8_t row = (uint8_t)(y - ty);
   while (*s) {
     const uint8_t *g = font5x7[fontIndex(*s++)];
     for (uint8_t col = 0; col < 5U; ++col)
-      if (((g[col] >> row) & 1U) && (tx + col < LCD_W)) line[tx + col] = fg;
+      if (((g[col] >> row) & 1U) && (tx + col < maxW)) line[tx + col] = fg;
     tx += 6U;
   }
 }
@@ -678,21 +679,61 @@ void renderUiScanline(uint16_t y, uint16_t *line565) {
     drawCrosshairScanline(y, line565, 4 + 128, 24 + 96, 0xFFFF);
   }
   if (cfg.hudMode != 2U) {
-    drawTextScanline(y, line565, 4, 2, hudCtr, 0xFFFF);
-    drawTextScanline(y, line565, 4, 12, hudParam, 0x07FF);
+    drawTextScanline(y, line565, 4, 2, hudCtr, 0xFFFF, LCD_W);
+    drawTextScanline(y, line565, 4, 12, hudParam, 0x07FF, LCD_W);
     if (cfg.hudMode == 0U) {
-      drawTextScanline(y, line565, 120, 2, hudBat, hudBatCol);
-      drawTextScanline(y, line565, 230, 2, hudImg, 0x07E0);
-      drawTextScanline(y, line565, 290, 24, hudMax, 0xF800);
-      drawTextScanline(y, line565, 290, 208, hudMin, 0xF81F);
-      drawTextScanline(y, line565, 4, 224, hudBot, 0xFFFF);
+      drawTextScanline(y, line565, 120, 2, hudBat, hudBatCol, LCD_W);
+      drawTextScanline(y, line565, 230, 2, hudImg, 0x07E0, LCD_W);
+      drawTextScanline(y, line565, 290, 24, hudMax, 0xF800, LCD_W);
+      drawTextScanline(y, line565, 290, 208, hudMin, 0xF81F, LCD_W);
+      drawTextScanline(y, line565, 4, 224, hudBot, 0xFFFF, LCD_W);
     }
   }
   if (appState == APP_USB && cfg.uvcFlip) {
     for (uint16_t x = 0; x < LCD_W / 2U; ++x) {
-      uint16_t tmp = line565[x];
-      line565[x] = line565[LCD_W - 1U - x];
-      line565[LCD_W - 1U - x] = tmp;
+      uint16_t tmp = line565[x]; line565[x] = line565[LCD_W - 1U - x]; line565[LCD_W - 1U - x] = tmp;
+    }
+  }
+}
+
+void renderUiScanline160(uint16_t y, uint16_t *line565) {
+  memset(line565, 0, 160U * sizeof(uint16_t));
+  if (y >= 12U && y < 108U) {
+    int syAbs = y - 12, row = syAbs >> 2;
+    const int16_t *r0 = &tFixed[row * 32];
+    uint16_t px = 2;
+    for (int col = 0; col < 32; ++col) {
+      int32_t k = ((r0[31 - col] - uvcMinFixed) * uvcScaleQ8) >> 8;
+      uint16_t c = rgb565Lut[k < 0 ? 0 : (k > 255 ? 255 : k)];
+      line565[px++] = c; line565[px++] = c; line565[px++] = c; line565[px++] = c;
+    }
+    if (cfg.hudMode != 2U) {
+      uint16_t bc = rgb565Lut[(uint8_t)(255U - (syAbs * 255U) / 95U)];
+      for (uint16_t x = 136; x <= 143; ++x) line565[x] = bc;
+    }
+  }
+  auto xh160 = [&](int cx, int cy, uint16_t col) {
+    if (cx < 2) cx = 2; if (cy < 2) cy = 2; if (cx > 157) cx = 157; if (cy > 117) cy = 117;
+    if ((int)y == cy) { for (int x = cx - 2; x <= cx + 2; ++x) line565[x] = col; }
+    else if ((int)y >= cy - 2 && (int)y <= cy + 2) line565[cx] = col;
+  };
+  if (cfg.crosshairMode == 0 || cfg.crosshairMode == 2) {
+    xh160(2 + (31 - (uvcMaxIdx % 32)) * 4 + 2, 12 + (uvcMaxIdx / 32) * 4 + 2, 0xF800);
+    xh160(2 + (31 - (uvcMinIdx % 32)) * 4 + 2, 12 + (uvcMinIdx / 32) * 4 + 2, 0xF81F);
+  }
+  if (cfg.crosshairMode == 0 || cfg.crosshairMode == 1) xh160(2 + 64, 12 + 48, 0xFFFF);
+
+  if (cfg.hudMode != 2U) {
+    drawTextScanline(y, line565, 2, 2, hudCtr, 0xFFFF, 160U);
+    drawTextScanline(y, line565, 56, 2, hudParam, 0x07FF, 160U);
+    if (cfg.hudMode == 0U) {
+      drawTextScanline(y, line565, 2, 111, hudBot, 0xFFFF, 160U);
+      drawTextScanline(y, line565, 112, 111, hudBat, hudBatCol, 160U);
+    }
+  }
+  if (cfg.uvcFlip) {
+    for (uint16_t x = 0; x < 80U; ++x) {
+      uint16_t tmp = line565[x]; line565[x] = line565[159U - x]; line565[159U - x] = tmp;
     }
   }
 }
@@ -781,24 +822,24 @@ static void runGallery(void) {
   drawVerticalGradientBar();
 }
 
-// ---------- Settings Menu (14 items) ----------
+// ---------- Settings Menu (15 items) ----------
 static void drawMenu(uint8_t sel) {
-  static const char * const LABELS[14] = {
+  static const char * const LABELS[15] = {
     "Refresh Rate", "ADC Resolution", "Crosshair", "Palette",
     "Temp Unit", "Rotation", "HUD Overlay", "Emissivity",
-    "Temp Scale", "Denoise", "USB Mode", "UVC Flip",
-    "Gallery (View/Del)", "Clear All Images"
+    "Temp Scale", "Denoise", "USB Mode", "UVC Res",
+    "UVC Flip", "Gallery (View/Del)", "Clear All Images"
   };
   fillRect(0, 0, LCD_W, LCD_H, 0x0000);
   drawText(10, 4, "SETTINGS  [B1:Next B2:Edit Hold:Exit]", 0x07FF, 0x0000);
   char val[24];
-  for (uint8_t i = 0; i < 14; ++i) {
+  for (uint8_t i = 0; i < 15; ++i) {
     uint16_t fg = (i == sel) ? 0x0000 : 0xFFFF, bg = (i == sel) ? 0x07E0 : 0x0000;
-    uint16_t y = 22 + i * 15;
-    if (i == sel) fillRect(6, y - 2, 308, 12, bg);
+    uint16_t y = 20 + i * 14;
+    if (i == sel) fillRect(6, y - 2, 308, 11, bg);
     drawText(10, y, LABELS[i], fg, bg);
     switch (i) {
-      case 0: strcpy(val, RR_STR[cfg.refreshRate % 7]); break;
+      case 0: strcpy(val, RR_STR[cfg.refreshRate % 8]); break;
       case 1: strcpy(val, RES_STR[cfg.resolution % 4]); break;
       case 2: strcpy(val, XH_STR[cfg.crosshairMode % 4]); break;
       case 3: strcpy(val, PAL_STR[cfg.palette % 4]); break;
@@ -809,9 +850,10 @@ static void drawMenu(uint8_t sel) {
       case 8: strcpy(val, cfg.scaleLocked ? "Locked" : "Auto"); break;
       case 9: strcpy(val, cfg.denoise ? "On" : "Off"); break;
       case 10: strcpy(val, USB_STR[cfg.usbDefault & 1]); break;
-      case 11: strcpy(val, cfg.uvcFlip ? "Mirror" : "Normal"); break;
-      case 12: snprintf(val, sizeof(val), "%u imgs >", activeImgCount); break;
-      case 13: strcpy(val, "[Press B2]"); break;
+      case 11: strcpy(val, cfg.uvcLowRes ? "160x120 4fps" : "320x240 1fps"); break;
+      case 12: strcpy(val, cfg.uvcFlip ? "Mirror" : "Normal"); break;
+      case 13: snprintf(val, sizeof(val), "%u imgs >", activeImgCount); break;
+      case 14: strcpy(val, "[Press B2]"); break;
     }
     drawText(185, y, val, fg, bg);
   }
@@ -826,10 +868,10 @@ static void runMenu(void) {
       saveSettings(); applyMlxConfig(); buildPaletteLut(cfg.palette); applyLcdRotation();
       commitThermalFrame();
       appState = APP_LIVE; break;
-    } else if (ev == EV_B1_SHORT) { sel = (sel + 1) % 14; dirty = true; }
+    } else if (ev == EV_B1_SHORT) { sel = (sel + 1) % 15; dirty = true; }
     else if (ev == EV_B2_SHORT) {
       switch (sel) {
-        case 0: cfg.refreshRate = (cfg.refreshRate + 1) % 7; break;
+        case 0: cfg.refreshRate = (cfg.refreshRate + 1) % 8; break;
         case 1: cfg.resolution = (cfg.resolution + 1) % 4; break;
         case 2: cfg.crosshairMode = (cfg.crosshairMode + 1) % 4; break;
         case 3: cfg.palette = (cfg.palette + 1) % 4; break;
@@ -840,9 +882,10 @@ static void runMenu(void) {
         case 8: cfg.scaleLocked ^= 1; break;
         case 9: cfg.denoise ^= 1; break;
         case 10: cfg.usbDefault ^= 1; break;
-        case 11: cfg.uvcFlip ^= 1; break;
-        case 12: appState = APP_GALLERY; return;
-        case 13:
+        case 11: cfg.uvcLowRes ^= 1; break;
+        case 12: cfg.uvcFlip ^= 1; break;
+        case 13: appState = APP_GALLERY; return;
+        case 14:
           drawText(90, 228, "ERASING ALL...", 0xF800, 0x0000);
           for (uint16_t s = 0; s < MAX_IMG_SLOTS; ++s) if (imageSlotIsUsed(s)) imageSlotMarkDeleted(s);
           processPendingErases(); break;
@@ -872,6 +915,7 @@ static void runUsbMode(void) {
   } else {
     drawText(65, 95,  "USB WEBCAM MODE (UVC)", 0x07FF, 0x0000);
     drawText(55, 120, "Hold any button to exit", 0xFFFF, 0x0000);
+    uvcConfigureRes(cfg.uvcLowRes != 0);
     usbStart(USB_UVC);
     subpageMask = 0;
     while (appState == APP_USB) {
@@ -935,7 +979,7 @@ void setup() {
     drawText(10, 10, "ERR EE", 0xFFE0, 0x0000); return;
   }
   applyMlxConfig();
-  i2cHighCycles = 18U; i2cLowCycles = 4U;
+  i2cHighCycles = 10U; i2cLowCycles = 2U;
   for (int i = 0; i < 768; ++i) { toGrid[i] = 25.0f; tFixed[i] = 25 * 16; }
   commitThermalFrame();
   delay(200);

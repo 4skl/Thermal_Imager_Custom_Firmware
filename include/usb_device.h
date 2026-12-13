@@ -7,6 +7,7 @@ extern void flashRead(uint32_t addr, uint8_t *buf, uint32_t len);
 extern bool imageSlotIsUsed(uint16_t slot);
 extern void imageSlotMarkDeleted(uint16_t slot);
 extern void renderUiScanline(uint16_t y, uint16_t *line565);
+extern void renderUiScanline160(uint16_t y, uint16_t *line565);
 
 #define MSC_IMG_DATA_OFFSET  65536UL
 #define MSC_IMG_SLOT_SIZE    233472UL
@@ -28,11 +29,9 @@ extern void renderUiScanline(uint16_t y, uint16_t *line565);
 #define MSC_FAT_DATE          0x5C21U
 #define MSC_FAT_TIME          0x6000U
 
-// UVC 1.1 Uncompressed YUY2 320x240 @ 1 fps (exact 4 packets per scanline)
-#define UVC_W            320U
-#define UVC_H            240U
-#define UVC_FRAME_BYTES  (UVC_W * UVC_H * 2UL)   // 153,600 bytes (0x00025800)
-#define UVC_PKT_MAX      162U                    // 2B header + 160B payload (80 px)
+// UVC 1.1 Uncompressed YUY2 (320x240 @ 1 fps or native 160x120 @ 4 fps)
+#define UVC_MAX_W        320U
+#define UVC_PKT_MAX      162U // 2B header + 160B payload (80 px)
 #define UVC_PAYLOAD_MAX  160U
 
 enum UsbRunMode : uint8_t { USB_OFF = 0, USB_MSC = 1, USB_UVC = 2 };
@@ -71,9 +70,12 @@ static uint8_t stalledEp = 0, senseKey = 0, senseAsc = 0, senseAscq = 0;
 
 // UVC state
 static volatile bool uvcStreaming = false;
+static bool     uvcLowRes = false;
+static uint16_t uvcW = 320U, uvcH = 240U;
+static uint32_t uvcFrameBytes = 320UL * 240UL * 2UL;
 static uint8_t  uvcPktBuf[UVC_PKT_MAX];
-static uint16_t uvcLine565[UVC_W];
-static uint8_t  uvcYuy2Line[UVC_W * 2U];
+static uint16_t uvcLine565[UVC_MAX_W];
+static uint8_t  uvcYuy2Line[UVC_MAX_W * 2U];
 static int16_t  uvcCachedY = -1;
 static uint32_t uvcBytePos = 0;
 static uint8_t  uvcFid = 0;
@@ -109,7 +111,7 @@ static const uint8_t mscCfgDesc[32] = {
 static const uint8_t uvcDevDesc[18] = {
   18, 1, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 0x83, 0x04, 0x41, 0x57, 0x00, 0x01, 1, 2, 3, 1
 };
-static const uint8_t uvcCfgDesc[167] = {
+static uint8_t uvcCfgDesc[167] = {
   // Configuration (9)
   9, 2, 167, 0, 2, 1, 0, 0x80, 50,
   // IAD (8)
@@ -130,9 +132,9 @@ static const uint8_t uvcCfgDesc[167] = {
   27, 0x24, 0x04, 1, 1,
   'Y','U','Y','2', 0x00,0x00, 0x10,0x00, 0x80,0x00, 0x00,0xAA,0x00,0x38,0x9B,0x71,
   16, 1, 0, 0, 0, 0,
-  // VS Uncompressed Frame: 320x240 @ 1 fps (30)
+  // VS Uncompressed Frame (30, starts at byte 115 — patched by uvcConfigureRes)
   30, 0x24, 0x05, 1, 0,
-  UVC_W & 0xFF, UVC_W >> 8, UVC_H & 0xFF, UVC_H >> 8,
+  320 & 0xFF, 320 >> 8, 240 & 0xFF, 240 >> 8,
   0x00, 0xC0, 0x12, 0x00, // minBitRate = 1,228,800
   0x00, 0xC0, 0x12, 0x00, // maxBitRate = 1,228,800
   0x00, 0x58, 0x02, 0x00, // maxVideoFrameBufSize = 153,600
@@ -161,6 +163,23 @@ static void usbBuildSerial(void) {
   for (int i = 0; i < 4; ++i) { usbStrSer[18 + 2*i] = hexd[(b >> (12 - 4*i)) & 0xF]; usbStrSer[19 + 2*i] = 0; }
 }
 
+static void uvcConfigureRes(bool lowRes) {
+  uvcLowRes = lowRes;
+  uvcW = lowRes ? 160U : 320U;
+  uvcH = lowRes ? 120U : 240U;
+  uvcFrameBytes = (uint32_t)uvcW * (uint32_t)uvcH * 2UL;
+  uint32_t interval = lowRes ? 2500000UL : 10000000UL; // 4 fps vs 1 fps
+
+  uPut16(&uvcCfgDesc[115 + 5],  uvcW);
+  uPut16(&uvcCfgDesc[115 + 7],  uvcH);
+  uPut32(&uvcCfgDesc[115 + 17], uvcFrameBytes);
+  uPut32(&uvcCfgDesc[115 + 21], interval);
+  uPut32(&uvcCfgDesc[115 + 26], interval);
+
+  uPut32(&uvcProbe[4],  interval);
+  uPut32(&uvcProbe[18], uvcFrameBytes);
+}
+
 // --- UVC YUY2 Full-UI Packet Builder (Cached Line + Run-Skipping) ---
 static inline void uvcRgb565ToYuv(uint16_t c, uint8_t &Y, uint8_t &U, uint8_t &V) {
   int r = (c >> 8) & 0xF8, g = (c >> 3) & 0xFC, b = (c << 3) & 0xF8;
@@ -173,21 +192,22 @@ static inline void uvcRgb565ToYuv(uint16_t c, uint8_t &Y, uint8_t &U, uint8_t &V
 }
 
 static uint16_t uvcBuildNextPacket(void) {
-  uint32_t rem = UVC_FRAME_BYTES - uvcBytePos;
+  uint32_t rem = uvcFrameBytes - uvcBytePos;
   uint32_t pay = (rem > UVC_PAYLOAD_MAX) ? UVC_PAYLOAD_MAX : rem;
-  bool eof = (uvcBytePos + pay >= UVC_FRAME_BYTES);
+  bool eof = (uvcBytePos + pay >= uvcFrameBytes);
   uvcPktBuf[0] = 2; // bHeaderLength
   uvcPktBuf[1] = 0x80U | (uvcFid & 1U) | (eof ? 0x02U : 0x00U); // EOH | FID | EOF
 
   uint32_t pxIdx = uvcBytePos >> 1;
-  uint16_t y = (uint16_t)(pxIdx / UVC_W);
-  uint16_t x = (uint16_t)(pxIdx % UVC_W);
+  uint16_t y = (uint16_t)(pxIdx / uvcW);
+  uint16_t x = (uint16_t)(pxIdx % uvcW);
 
   if ((int16_t)y != uvcCachedY) {
-    renderUiScanline(y, uvcLine565);
+    if (uvcLowRes) renderUiScanline160(y, uvcLine565);
+    else           renderUiScanline(y, uvcLine565);
     uint16_t prevC = 0xFFFF;
     uint8_t py = 16, pu = 128, pv = 128;
-    for (uint16_t i = 0; i < UVC_W; i += 2U) {
+    for (uint16_t i = 0; i < uvcW; i += 2U) {
       uint16_t c0 = uvcLine565[i], c1 = uvcLine565[i + 1U];
       if (c0 != prevC) { uvcRgb565ToYuv(c0, py, pu, pv); prevC = c0; }
       uint8_t y0 = py, u0 = pu, v0 = pv;
