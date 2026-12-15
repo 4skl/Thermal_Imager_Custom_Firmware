@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 
-extern void flashRead(uint32_t addr, uint8_t *buf, uint32_t len);
+extern bool flashRead(uint32_t addr, uint8_t *buf, uint32_t len);
 extern bool imageSlotIsUsed(uint16_t slot);
 extern void imageSlotMarkDeleted(uint16_t slot);
 extern void renderUiScanline(uint16_t y, uint16_t *line565);
@@ -247,7 +247,7 @@ static void uvcSendNextInIsr(PCD_HandleTypeDef *p) {
 }
 
 // --- Virtual FAT16 ---
-static void mscBuildSector(uint32_t lba, uint8_t *buf) {
+static bool mscBuildSector(uint32_t lba, uint8_t *buf) {
   memset(buf, 0, MSC_SECTOR_SIZE);
   if (lba == 0) {
     buf[0] = 0xEB; buf[1] = 0x3C; buf[2] = 0x90;
@@ -295,9 +295,10 @@ static void mscBuildSector(uint32_t lba, uint8_t *buf) {
     if (slot < MSC_MAX_IMAGES && imageSlotIsUsed((uint16_t)slot) && off < MSC_BMP_FILE_SIZE) {
       uint32_t n = MSC_BMP_FILE_SIZE - off;
       if (n > MSC_SECTOR_SIZE) n = MSC_SECTOR_SIZE;
-      flashRead(MSC_IMG_DATA_OFFSET + slot * MSC_IMG_SLOT_SIZE + off, buf, n);
+      if (!flashRead(MSC_IMG_DATA_OFFSET + slot * MSC_IMG_SLOT_SIZE + off, buf, n)) return false;
     }
   }
+  return true;
 }
 
 static void mscProcessWriteSector(uint32_t lba, const uint8_t *buf) {
@@ -580,7 +581,12 @@ static bool usbStart(UsbRunMode mode) {
   hpcd.Init.speed = PCD_SPEED_FULL;
   hpcd.Init.ep0_mps = EP_MPS_64;
   hpcd.Init.phy_itface = PCD_PHY_EMBEDDED;
-  if (HAL_PCD_Init(&hpcd) != HAL_OK) { __HAL_RCC_USB_CLK_DISABLE(); usbRunMode = USB_OFF; return false; }
+  if (HAL_PCD_Init(&hpcd) != HAL_OK) {
+    __HAL_RCC_USB_CLK_DISABLE();
+    usbPullup(false);
+    usbRunMode = USB_OFF;
+    return false;
+  }
 
   if (mode == USB_UVC) {
     HAL_PCDEx_PMAConfig(&hpcd, 0x00, PCD_SNG_BUF, 0x020);
@@ -595,7 +601,14 @@ static bool usbStart(UsbRunMode mode) {
 
   HAL_NVIC_SetPriority(USB_LP_CAN1_RX0_IRQn, 2, 0);
   HAL_NVIC_EnableIRQ(USB_LP_CAN1_RX0_IRQn);
-  HAL_PCD_Start(&hpcd);
+  if (HAL_PCD_Start(&hpcd) != HAL_OK) {
+    HAL_NVIC_DisableIRQ(USB_LP_CAN1_RX0_IRQn);
+    HAL_PCD_DeInit(&hpcd);
+    __HAL_RCC_USB_CLK_DISABLE();
+    usbPullup(false);
+    usbRunMode = USB_OFF;
+    return false;
+  }
   usbPullup(true);
   return true;
 }
@@ -613,7 +626,7 @@ static void usbStop(void) {
 static void usbPoll(void) {
   if (usbRunMode == USB_MSC && mscNeedSector) {
     mscNeedSector = false;
-    mscBuildSector(curLba, sectorBuf);
+    if (!mscBuildSector(curLba, sectorBuf)) { mscFail(3, 0x11, 0); return; }
     HAL_PCD_EP_Transmit(&hpcd, 0x81, sectorBuf, MSC_SECTOR_SIZE);
   }
 }

@@ -110,6 +110,7 @@ static int32_t lockedMinFixed = 20 * 16, lockedMaxFixed = 40 * 16;
 static uint16_t activeImgCount = 0;
 static uint8_t imgSlotUsed[(MAX_IMG_SLOTS + 7U) / 8U];
 static volatile uint8_t imgPendingErase[(MAX_IMG_SLOTS + 7U) / 8U];
+static volatile bool flashFault = false;
 
 // Button state machine
 static uint16_t ladderIdleAdc = 4095U;
@@ -487,30 +488,76 @@ static void commitThermalFrame(void) {
 
 // ---------- XT25F128B SPI Flash ----------
 static void flashSelect(bool sel) { digitalWrite(FLASH_CS, sel ? LOW : HIGH); }
-static inline uint8_t spi1TxRx(uint8_t d) {
-  while (!(SPI1->SR & SPI_SR_TXE)) {}
+static bool flashFail(void) { flashFault = true; flashSelect(false); return false; }
+static bool spi1TxRx(uint8_t d, uint8_t *received) {
+  uint32_t timeout = 100000UL;
+  while (!(SPI1->SR & SPI_SR_TXE)) if (--timeout == 0) return false;
   *(__IO uint8_t *)&SPI1->DR = d;
-  while (!(SPI1->SR & SPI_SR_RXNE)) {}
-  return *(__IO uint8_t *)&SPI1->DR;
+  timeout = 100000UL;
+  while (!(SPI1->SR & SPI_SR_RXNE)) if (--timeout == 0) return false;
+  *received = *(__IO uint8_t *)&SPI1->DR;
+  return true;
 }
-static void flashWaitBusy(void) { flashSelect(true); spi1TxRx(0x05); while (spi1TxRx(0x00) & 0x01) {} flashSelect(false); }
-static void flashWriteEnable(void) { flashSelect(true); spi1TxRx(0x06); flashSelect(false); }
-void flashRead(uint32_t addr, uint8_t *buf, uint32_t len) {
-  flashWaitBusy(); flashSelect(true);
-  spi1TxRx(0x03); spi1TxRx(addr >> 16); spi1TxRx(addr >> 8); spi1TxRx(addr);
-  for (uint32_t i = 0; i < len; ++i) buf[i] = spi1TxRx(0x00);
+static bool flashWaitBusy(void) {
+  uint8_t value;
+  flashSelect(true);
+  if (!spi1TxRx(0x05, &value)) return flashFail();
+  uint32_t start = millis();
+  for (;;) {
+    if (!spi1TxRx(0x00, &value)) return flashFail();
+    if ((value & 0x01U) == 0U) { flashSelect(false); return true; }
+    if ((uint32_t)(millis() - start) >= 2000UL) return flashFail();
+    delay(1);
+  }
+}
+static bool flashWriteEnable(void) {
+  uint8_t value;
+  flashSelect(true);
+  bool ok = spi1TxRx(0x06, &value);
   flashSelect(false);
+  return ok ? true : flashFail();
 }
-static void flashEraseSector(uint32_t addr) {
-  flashWaitBusy(); flashWriteEnable(); flashSelect(true);
-  spi1TxRx(0x20); spi1TxRx(addr >> 16); spi1TxRx(addr >> 8); spi1TxRx(addr);
-  flashSelect(false); flashWaitBusy();
+bool flashRead(uint32_t addr, uint8_t *buf, uint32_t len) {
+  if (len == 0U) return true;
+  if (buf == nullptr || !flashWaitBusy()) return flashFail();
+  flashSelect(true);
+  uint8_t value;
+  if (!spi1TxRx(0x03, &value) ||
+      !spi1TxRx((uint8_t)(addr >> 16), &value) ||
+      !spi1TxRx((uint8_t)(addr >> 8), &value) ||
+      !spi1TxRx((uint8_t)addr, &value)) return flashFail();
+  for (uint32_t i = 0; i < len; ++i) {
+    if (!spi1TxRx(0x00, &buf[i])) return flashFail();
+  }
+  flashSelect(false);
+  return true;
 }
-static void flashProgramPage(uint32_t addr, const uint8_t *buf, uint32_t len) {
-  flashWaitBusy(); flashWriteEnable(); flashSelect(true);
-  spi1TxRx(0x02); spi1TxRx(addr >> 16); spi1TxRx(addr >> 8); spi1TxRx(addr);
-  for (uint32_t i = 0; i < len; ++i) spi1TxRx(buf[i]);
-  flashSelect(false); flashWaitBusy();
+static bool flashEraseSector(uint32_t addr) {
+  if (!flashWaitBusy() || !flashWriteEnable()) return false;
+  flashSelect(true);
+  uint8_t value;
+  if (!spi1TxRx(0x20, &value) ||
+      !spi1TxRx((uint8_t)(addr >> 16), &value) ||
+      !spi1TxRx((uint8_t)(addr >> 8), &value) ||
+      !spi1TxRx((uint8_t)addr, &value)) return flashFail();
+  flashSelect(false);
+  return flashWaitBusy();
+}
+static bool flashProgramPage(uint32_t addr, const uint8_t *buf, uint32_t len) {
+  if (len == 0U) return true;
+  if (buf == nullptr || len > 256U || (addr & 0xFFU) + len > 256U) return flashFail();
+  if (!flashWaitBusy() || !flashWriteEnable()) return false;
+  flashSelect(true);
+  uint8_t value;
+  if (!spi1TxRx(0x02, &value) ||
+      !spi1TxRx((uint8_t)(addr >> 16), &value) ||
+      !spi1TxRx((uint8_t)(addr >> 8), &value) ||
+      !spi1TxRx((uint8_t)addr, &value)) return flashFail();
+  for (uint32_t i = 0; i < len; ++i) {
+    if (!spi1TxRx(buf[i], &value)) return flashFail();
+  }
+  flashSelect(false);
+  return flashWaitBusy();
 }
 
 bool imageSlotIsUsed(uint16_t slot) { return (slot < MAX_IMG_SLOTS) && ((imgSlotUsed[slot >> 3] & (1U << (slot & 7U))) != 0); }
@@ -520,24 +567,31 @@ void imageSlotMarkDeleted(uint16_t slot) {
   if (imgSlotUsed[slot >> 3] & m) { imgSlotUsed[slot >> 3] &= ~m; if (activeImgCount > 0) activeImgCount--; }
   imgPendingErase[slot >> 3] |= m;
 }
-static void processPendingErases(void) {
+static bool processPendingErases(void) {
   for (uint16_t s = 0; s < MAX_IMG_SLOTS; ++s) {
     uint8_t m = (uint8_t)(1U << (s & 7U));
     if (imgPendingErase[s >> 3] & m) {
-      flashEraseSector(IMG_DATA_OFFSET + (uint32_t)s * IMG_SLOT_SIZE);
+      if (!flashEraseSector(IMG_DATA_OFFSET + (uint32_t)s * IMG_SLOT_SIZE)) return false;
       imgPendingErase[s >> 3] &= ~m;
     }
   }
+  return true;
 }
-static uint16_t flashScanImageCount(void) {
+static bool flashScanImageCount(uint16_t *count) {
   memset(imgSlotUsed, 0, sizeof(imgSlotUsed));
   memset((void *)imgPendingErase, 0, sizeof(imgPendingErase));
+  if (count == nullptr) return false;
   uint16_t cnt = 0; uint8_t sig[2];
   for (uint16_t s = 0; s < MAX_IMG_SLOTS; ++s) {
-    flashRead(IMG_DATA_OFFSET + (uint32_t)s * IMG_SLOT_SIZE, sig, 2);
+    if (!flashRead(IMG_DATA_OFFSET + (uint32_t)s * IMG_SLOT_SIZE, sig, 2)) {
+      memset(imgSlotUsed, 0, sizeof(imgSlotUsed));
+      *count = 0;
+      return false;
+    }
     if (sig[0] == 'B' && sig[1] == 'M') { imgSlotUsed[s >> 3] |= (uint8_t)(1U << (s & 7U)); cnt++; }
   }
-  return cnt;
+  *count = cnt;
+  return true;
 }
 
 // ---------- Persistent Settings ----------
@@ -546,20 +600,26 @@ static uint16_t calcCfgCrc(const Settings *s) {
   for (size_t i = 0; i < offsetof(Settings, checksum); ++i) sum = (uint16_t)((sum << 5) + sum + p[i]);
   return sum;
 }
-static void loadSettings(void) {
-  flashRead(CFG_FLASH_ADDR, (uint8_t *)&cfg, sizeof(cfg));
-  if (cfg.magic != CFG_MAGIC || cfg.checksum != calcCfgCrc(&cfg)) {
-    cfg.magic = CFG_MAGIC; cfg.refreshRate = 3; cfg.resolution = 2; cfg.crosshairMode = 0;
-    cfg.palette = 0; cfg.unitF = 0; cfg.rotation = 0; cfg.hudMode = 0;
-    cfg.emissivityPct = 95; cfg.usbDefault = 0; cfg.scaleLocked = 0;
-    cfg.denoise = 1; cfg.uvcFlip = 0; cfg.uvcLowRes = 0;
-    cfg.checksum = calcCfgCrc(&cfg);
-  }
+static void setDefaultSettings(void) {
+  cfg.magic = CFG_MAGIC; cfg.refreshRate = 3; cfg.resolution = 2; cfg.crosshairMode = 0;
+  cfg.palette = 0; cfg.unitF = 0; cfg.rotation = 0; cfg.hudMode = 0;
+  cfg.emissivityPct = 95; cfg.usbDefault = 0; cfg.scaleLocked = 0;
+  cfg.denoise = 1; cfg.uvcFlip = 0; cfg.uvcLowRes = 0;
+  cfg.checksum = calcCfgCrc(&cfg);
 }
-static void saveSettings(void) {
+static bool loadSettings(void) {
+  if (!flashRead(CFG_FLASH_ADDR, (uint8_t *)&cfg, sizeof(cfg))) {
+    setDefaultSettings();
+    return false;
+  }
+  if (cfg.magic != CFG_MAGIC || cfg.checksum != calcCfgCrc(&cfg)) {
+    setDefaultSettings();
+  }
+  return true;
+}
+static bool saveSettings(void) {
   cfg.magic = CFG_MAGIC; cfg.checksum = calcCfgCrc(&cfg);
-  flashEraseSector(CFG_FLASH_ADDR);
-  flashProgramPage(CFG_FLASH_ADDR, (const uint8_t *)&cfg, sizeof(cfg));
+  return flashEraseSector(CFG_FLASH_ADDR) && flashProgramPage(CFG_FLASH_ADDR, (const uint8_t *)&cfg, sizeof(cfg));
 }
 
 // ---------- LCD & Palettes ----------
@@ -689,6 +749,7 @@ void renderUiScanline(uint16_t y, uint16_t *line565) {
       drawTextScanline(y, line565, 4, 224, hudBot, 0xFFFF, LCD_W);
     }
   }
+  if (flashFault) drawTextScanline(y, line565, 4, 224, "FLASH ERROR", 0xF800, LCD_W);
   if (appState == APP_USB && cfg.uvcFlip) {
     for (uint16_t x = 0; x < LCD_W / 2U; ++x) {
       uint16_t tmp = line565[x]; line565[x] = line565[LCD_W - 1U - x]; line565[LCD_W - 1U - x] = tmp;
@@ -731,6 +792,7 @@ void renderUiScanline160(uint16_t y, uint16_t *line565) {
       drawTextScanline(y, line565, 112, 111, hudBat, hudBatCol, 160U);
     }
   }
+  if (flashFault) drawTextScanline(y, line565, 2, 111, "FLASH ERROR", 0xF800, 160U);
   if (cfg.uvcFlip) {
     for (uint16_t x = 0; x < 80U; ++x) {
       uint16_t tmp = line565[x]; line565[x] = line565[159U - x]; line565[159U - x] = tmp;
@@ -747,11 +809,13 @@ static bool saveBmpToFlash(void) {
   uint16_t slot = findFreeImageSlot();
   if (slot == 0xFFFFU) return false;
   uint32_t baseAddr = IMG_DATA_OFFSET + (uint32_t)slot * IMG_SLOT_SIZE;
-  for (uint32_t off = 0; off < IMG_SLOT_SIZE; off += FLASH_SECTOR_SIZE) flashEraseSector(baseAddr + off);
+  for (uint32_t off = 0; off < IMG_SLOT_SIZE; off += FLASH_SECTOR_SIZE) {
+    if (!flashEraseSector(baseAddr + off)) return false;
+  }
 
   uint8_t page[256] = {0};
   uint32_t fileSize = 54UL + (uint32_t)LCD_W * (uint32_t)LCD_H * 3UL;
-  page[0]='B'; page[1]='M'; memcpy(&page[2], &fileSize, 4);
+  page[0]=0xFF; page[1]=0xFF; memcpy(&page[2], &fileSize, 4);
   page[10]=54; page[14]=40; page[18]=LCD_W&0xFF; page[19]=LCD_W>>8; page[22]=LCD_H&0xFF; page[23]=LCD_H>>8; page[26]=1; page[28]=24;
 
   uint16_t line565[LCD_W];
@@ -763,11 +827,16 @@ static bool saveBmpToFlash(void) {
       uint8_t bgr[3] = {(uint8_t)((c & 0x1F)<<3), (uint8_t)((c >> 3) & 0xFC), (uint8_t)((c >> 8) & 0xF8)};
       for (int k = 0; k < 3; ++k) {
         page[pIdx++] = bgr[k];
-        if (pIdx == 256U) { flashProgramPage(writeAddr, page, 256U); writeAddr += 256U; pIdx = 0; }
+        if (pIdx == 256U) {
+          if (!flashProgramPage(writeAddr, page, 256U)) return false;
+          writeAddr += 256U; pIdx = 0;
+        }
       }
     }
   }
-  if (pIdx > 0) flashProgramPage(writeAddr, page, pIdx);
+  if (pIdx > 0 && !flashProgramPage(writeAddr, page, pIdx)) return false;
+  const uint8_t bmpSignature[2] = {'B', 'M'};
+  if (!flashProgramPage(baseAddr, bmpSignature, sizeof(bmpSignature))) return false;
   imgSlotUsed[slot >> 3] |= (uint8_t)(1U << (slot & 7U));
   activeImgCount++;
   snprintf(hudImg, sizeof(hudImg), "IMG:%2u  ", activeImgCount);
@@ -775,12 +844,12 @@ static bool saveBmpToFlash(void) {
 }
 
 // ---------- On-Device Gallery ----------
-static void displayBmpFromFlash(uint16_t slot) {
+static bool displayBmpFromFlash(uint16_t slot) {
   uint32_t base = IMG_DATA_OFFSET + (uint32_t)slot * IMG_SLOT_SIZE + 54UL;
   uint8_t rowBgr[LCD_W * 3U];
   for (int y = (int)LCD_H - 1; y >= 0; --y) {
     uint32_t fileRow = (uint32_t)((LCD_H - 1) - y);
-    flashRead(base + fileRow * LCD_W * 3U, rowBgr, sizeof(rowBgr));
+    if (!flashRead(base + fileRow * LCD_W * 3U, rowBgr, sizeof(rowBgr))) return false;
     GPIOA->BRR = (1U << 3); setWindow(0, (uint16_t)y, LCD_W - 1, (uint16_t)y); GPIOA->BSRR = (1U << 2);
     for (uint16_t x = 0; x < LCD_W; ++x) {
       uint8_t b = rowBgr[x*3], g = rowBgr[x*3+1], r = rowBgr[x*3+2];
@@ -791,26 +860,40 @@ static void displayBmpFromFlash(uint16_t slot) {
   char hdr[32];
   snprintf(hdr, sizeof(hdr), "IMG_%03u (%u/%u) [B2L:DEL]", slot, (unsigned)activeImgCount, MAX_IMG_SLOTS);
   drawText(4, 2, hdr, 0xFFE0, 0x0000);
+  return true;
 }
 
 static void runGallery(void) {
   fillRect(0, 0, LCD_W, LCD_H, 0x0000);
   if (activeImgCount == 0) {
-    drawText(90, 110, "NO SAVED IMAGES", 0xFFE0, 0x0000);
+    drawText(flashFault ? 105 : 90, 110, flashFault ? "FLASH ERROR" : "NO SAVED IMAGES",
+             flashFault ? 0xF800 : 0xFFE0, 0x0000);
     delay(900); appState = APP_LIVE; return;
   }
   int cur = 0;
   while (cur < MAX_IMG_SLOTS && !imageSlotIsUsed(cur)) cur++;
   bool dirty = true;
   while (appState == APP_GALLERY) {
-    if (dirty) { displayBmpFromFlash((uint16_t)cur); dirty = false; }
+    if (dirty) {
+      if (!displayBmpFromFlash((uint16_t)cur)) {
+        drawText(105, 115, "FLASH ERROR", 0xF800, 0x0000);
+        appState = APP_LIVE;
+        break;
+      }
+      dirty = false;
+    }
     BtnEvent ev = takeButtonEvent();
     if (ev == EV_B1_LONG) { appState = APP_LIVE; break; }
     else if (ev == EV_B1_SHORT) { do { cur = (cur + 1) % MAX_IMG_SLOTS; } while (!imageSlotIsUsed(cur)); dirty = true; }
     else if (ev == EV_B2_SHORT) { do { cur = (cur + MAX_IMG_SLOTS - 1) % MAX_IMG_SLOTS; } while (!imageSlotIsUsed(cur)); dirty = true; }
     else if (ev == EV_B2_LONG) {
       drawText(100, 115, "DELETING...", 0xF800, 0x0000);
-      imageSlotMarkDeleted((uint16_t)cur); processPendingErases();
+      imageSlotMarkDeleted((uint16_t)cur);
+      if (!processPendingErases()) {
+        drawText(105, 115, "FLASH ERROR", 0xF800, 0x0000);
+        appState = APP_LIVE;
+        break;
+      }
       if (activeImgCount == 0) { appState = APP_LIVE; break; }
       while (!imageSlotIsUsed(cur)) cur = (cur + 1) % MAX_IMG_SLOTS;
       dirty = true;
@@ -857,6 +940,7 @@ static void drawMenu(uint8_t sel) {
     }
     drawText(185, y, val, fg, bg);
   }
+  if (flashFault) drawText(10, 228, "FLASH ERROR", 0xF800, 0x0000);
 }
 
 static void runMenu(void) {
@@ -865,7 +949,8 @@ static void runMenu(void) {
     if (dirty) { drawMenu(sel); dirty = false; }
     BtnEvent ev = takeButtonEvent();
     if (ev == EV_B1_LONG || ev == EV_B2_LONG) {
-      saveSettings(); applyMlxConfig(); buildPaletteLut(cfg.palette); applyLcdRotation();
+      if (!saveSettings()) drawText(105, 228, "FLASH ERROR", 0xF800, 0x0000);
+      applyMlxConfig(); buildPaletteLut(cfg.palette); applyLcdRotation();
       commitThermalFrame();
       appState = APP_LIVE; break;
     } else if (ev == EV_B1_SHORT) { sel = (sel + 1) % 15; dirty = true; }
@@ -888,7 +973,8 @@ static void runMenu(void) {
         case 14:
           drawText(90, 228, "ERASING ALL...", 0xF800, 0x0000);
           for (uint16_t s = 0; s < MAX_IMG_SLOTS; ++s) if (imageSlotIsUsed(s)) imageSlotMarkDeleted(s);
-          processPendingErases(); break;
+          if (!processPendingErases()) drawText(105, 228, "FLASH ERROR", 0xF800, 0x0000);
+          break;
       }
       dirty = true;
     }
@@ -904,34 +990,44 @@ static void runUsbMode(void) {
   if (cfg.usbDefault == 0) {
     drawText(75, 95,  "USB MASS STORAGE MODE", 0x07E0, 0x0000);
     drawText(55, 120, "Hold any button to exit", 0xFFFF, 0x0000);
-    usbStart(USB_MSC); // LCD untouched while USB is active (protects PB9 pull-up)
-    while (appState == APP_USB) {
-      usbPoll();
-      BtnEvent ev = takeButtonEvent();
-      if (ev == EV_B1_LONG || ev == EV_B2_LONG) appState = APP_LIVE;
+    if (usbStart(USB_MSC)) {
+      while (appState == APP_USB) {
+        usbPoll();
+        BtnEvent ev = takeButtonEvent();
+        if (ev == EV_B1_LONG || ev == EV_B2_LONG) appState = APP_LIVE;
+      }
+      usbStop();
+      processPendingErases();
+    } else {
+      drawText(85, 145, "USB INIT FAILED", 0xF800, 0x0000);
+      delay(1000);
+      appState = APP_LIVE;
     }
-    usbStop();
-    processPendingErases();
   } else {
     drawText(65, 95,  "USB WEBCAM MODE (UVC)", 0x07FF, 0x0000);
     drawText(55, 120, "Hold any button to exit", 0xFFFF, 0x0000);
     uvcConfigureRes(cfg.uvcLowRes != 0);
-    usbStart(USB_UVC);
-    subpageMask = 0;
-    while (appState == APP_USB) {
-      BtnEvent ev = takeButtonEvent();
-      if (ev == EV_B1_LONG || ev == EV_B2_LONG) { appState = APP_LIVE; break; }
-      uint8_t sp = 0;
-      if (mlxReady && mlxWaitAndReadSubpage(&sp)) {
-        mlxCalculateTo(&mlxCal, sp, cfg.emissivityPct / 100.0f);
-        subpageMask |= (uint8_t)(1U << (sp & 1U));
-        if (subpageMask == 3U) {
-          subpageMask = 0;
-          commitThermalFrame();
+    if (usbStart(USB_UVC)) {
+      subpageMask = 0;
+      while (appState == APP_USB) {
+        BtnEvent ev = takeButtonEvent();
+        if (ev == EV_B1_LONG || ev == EV_B2_LONG) { appState = APP_LIVE; break; }
+        uint8_t sp = 0;
+        if (mlxReady && mlxWaitAndReadSubpage(&sp)) {
+          mlxCalculateTo(&mlxCal, sp, cfg.emissivityPct / 100.0f);
+          subpageMask |= (uint8_t)(1U << (sp & 1U));
+          if (subpageMask == 3U) {
+            subpageMask = 0;
+            commitThermalFrame();
+          }
         }
       }
+      usbStop();
+    } else {
+      drawText(85, 145, "USB INIT FAILED", 0xF800, 0x0000);
+      delay(1000);
+      appState = APP_LIVE;
     }
-    usbStop();
   }
   GPIOB->CRL = 0x33333333; GPIOB->CRH = 0x33333333;
   fillRect(0, 0, LCD_W, LCD_H, 0x0000);
@@ -960,7 +1056,7 @@ void setup() {
   pinMode(FLASH_CS, OUTPUT); digitalWrite(FLASH_CS, HIGH);
   SPI.begin();
   loadSettings();
-  activeImgCount = flashScanImageCount();
+  flashScanImageCount(&activeImgCount);
 
   digitalWrite(LCD_RST, LOW); delay(50); digitalWrite(LCD_RST, HIGH); delay(120);
   GPIOA->BRR = (1U << 3);
@@ -999,7 +1095,8 @@ void loop() {
   if (ev == EV_B1_SHORT) {
     drawText(240, 224, "SAVE", 0x07E0, 0x0000);
     bool ok = saveBmpToFlash();
-    drawText(240, 224, ok ? "OK  " : "FULL", ok ? 0x07E0 : 0xF800, 0x0000);
+    drawText(240, 224, ok ? "OK  " : (flashFault ? "ERR " : "FULL"),
+             ok ? 0x07E0 : 0xF800, 0x0000);
   }
 
   if (!mlxReady) { delay(50); return; }
@@ -1059,4 +1156,5 @@ void loop() {
       drawText(4, 224, hudBot, 0xFFFF, 0x0000);
     }
   }
+  if (flashFault) drawText(4, 224, "FLASH ERROR", 0xF800, 0x0000);
 }
