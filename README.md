@@ -92,8 +92,9 @@ The firmware drives a 320x240 LCD, reads an MLX90640 thermal sensor, stores capt
 ### UVC mode (USB webcam)
 
 - UVC 1.1, uncompressed YUY2.
-- Frame interval: 10,000,000 ns (1 fps for 320x240; 250,000 ns for 4 fps at 160x120).
+- Frame interval: 10,000,000 ns (1 fps for 320x240; 2,500,000 ns for 4 fps at 160x120).
 - Packets: 2-byte header + up to 160 payload bytes (80 pixels per packet).
+- The uncompressed YUY2 stream includes a color-matching descriptor for its BT.601 YUV matrix.
 - Emitted frames are the LCD-rendered images (including HUD overlays), produced by the scanline render functions; UVC Flip mirrors the frame.
 
 ## Storage layout

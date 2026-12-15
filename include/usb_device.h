@@ -62,7 +62,7 @@ static uint16_t ep0TxRem = 0;
 // MSC state
 enum BotState : uint8_t { BOT_IDLE, BOT_DATA_IN, BOT_DATA_OUT, BOT_CSW, BOT_STALLED, BOT_FATAL };
 static volatile BotState botState = BOT_IDLE;
-static uint8_t ep1OutBuf[64], ep1InBuf[64], sectorBuf[MSC_SECTOR_SIZE], cswBuf[16], ep0Buf[8];
+static uint8_t ep1OutBuf[64], ep1InBuf[64], ep0OutBuf[64], sectorBuf[MSC_SECTOR_SIZE], cswBuf[16], ep0Buf[8];
 static uint32_t cbwTag = 0, cbwDataLen = 0, sentBytes = 0;
 static bool cbwDirIn = true, readActive = false, writeActive = false;
 static uint32_t curLba = 0, remBlocks = 0, writeOffset = 0;
@@ -127,9 +127,9 @@ static const uint8_t mscCfgDesc[32] = {
 static const uint8_t uvcDevDesc[18] = {
   18, 1, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 0x83, 0x04, 0x41, 0x57, 0x00, 0x01, 1, 2, 3, 1
 };
-static uint8_t uvcCfgDesc[161] = {
+static uint8_t uvcCfgDesc[167] = {
   // Configuration (9)
-  9, 2, 161, 0, 2, 1, 0, 0x80, 50,
+  9, 2, 167, 0, 2, 1, 0, 0x80, 50,
   // IAD (8)
   8, 11, 0, 2, 0x0E, 0x03, 0x00, 2,
   // VC Interface 0 (9)
@@ -142,8 +142,8 @@ static uint8_t uvcCfgDesc[161] = {
   9, 0x24, 0x03, 2, 0x01, 0x01, 0, 1, 0,
   // VS Interface 1 Alt 0 (9)
   9, 4, 1, 0, 0, 0x0E, 0x02, 0x00, 0,
-  // VS Input Header (14) - total VS = 71
-  14, 0x24, 0x01, 1, 71, 0, 0x81, 0, 2, 0, 0, 0, 1, 0,
+  // VS Input Header (14) - total VS = 77
+  14, 0x24, 0x01, 1, 77, 0, 0x81, 0, 2, 0, 0, 0, 1, 0,
   // VS Uncompressed Format: YUY2 (27)
   27, 0x24, 0x04, 1, 1,
   'Y','U','Y','2', 0x00,0x00, 0x10,0x00, 0x80,0x00, 0x00,0xAA,0x00,0x38,0x9B,0x71,
@@ -157,6 +157,8 @@ static uint8_t uvcCfgDesc[161] = {
   0x80, 0x96, 0x98, 0x00, // defaultFrameInterval = 10,000,000 (1 fps)
   1,                      // bFrameIntervalType = 1 discrete
   0x80, 0x96, 0x98, 0x00, // dwFrameInterval[0]
+  // VS Color Matching: BT.709 primaries/transfer, BT.601 YUY2 matrix
+  6, 0x24, 0x0D, 1, 1, 4,
   // VS Interface 1 Alt 1 (9)
   9, 4, 1, 1, 1, 0x0E, 0x02, 0x00, 0,
   // Isochronous IN EP 0x81 (7)
@@ -347,6 +349,11 @@ static inline void ep0Send(const uint8_t *p, uint16_t len, uint16_t wLen) {
 }
 static inline void ep0Ack(void)   { ep0TxRem = 0; HAL_PCD_EP_Transmit(&hpcd, 0x80, nullptr, 0); }
 static inline void ep0Stall(void) { ep0TxRem = 0; HAL_PCD_EP_SetStall(&hpcd, 0x80); }
+static void ep0PrepareNextSetup(PCD_HandleTypeDef *p) {
+  HAL_PCD_EP_ClrStall(p, 0x80);
+  HAL_PCD_EP_ClrStall(p, 0x00);
+  HAL_PCD_EP_Receive(p, 0x00, ep0OutBuf, sizeof(ep0OutBuf));
+}
 
 static void mscSendCsw(uint8_t status) {
   uint32_t res = (sentBytes < cbwDataLen) ? (cbwDataLen - sentBytes) : 0;
@@ -416,6 +423,11 @@ extern "C" void HAL_PCD_ResetCallback(PCD_HandleTypeDef *p) {
   memcpy(uvcProbe, uvcProbeDef, sizeof(uvcProbe)); memcpy(uvcCommit, uvcProbeDef, sizeof(uvcCommit));
   HAL_PCD_EP_Open(p, 0x00, 64, EP_TYPE_CTRL);
   HAL_PCD_EP_Open(p, 0x80, 64, EP_TYPE_CTRL);
+  ep0PrepareNextSetup(p);
+}
+
+extern "C" void HAL_PCD_ResumeCallback(PCD_HandleTypeDef *p) {
+  ep0PrepareNextSetup(p);
 }
 
 extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
@@ -558,7 +570,7 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
 extern "C" void HAL_PCD_DataInStageCallback(PCD_HandleTypeDef *p, uint8_t epnum) {
   if (epnum == 0) {
     if (ep0TxRem > 0) ep0SendNext();
-    else HAL_PCD_EP_Receive(p, 0x00, nullptr, 0);
+    else ep0PrepareNextSetup(p);
     return;
   }
   if (epnum != 1) return;
