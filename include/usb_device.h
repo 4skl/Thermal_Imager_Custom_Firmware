@@ -29,10 +29,15 @@ extern void renderUiScanline160(uint16_t y, uint16_t *line565);
 #define MSC_FAT_DATE          0x5C21U
 #define MSC_FAT_TIME          0x6000U
 
-// UVC 1.1 Uncompressed YUY2 (320x240 @ 1 fps or native 160x120 @ 4 fps)
+// UVC 1.1 Uncompressed YUY2 over a 64-byte bulk endpoint.
 #define UVC_MAX_W        320U
-#define UVC_PKT_MAX      162U // 2B header + up to 160B payload (80 px * 2B)
-#define UVC_PAYLOAD_MAX  160U
+#define UVC_PKT_MAX      642U // 2B header + up to 640B payload (one 320px YUY2 row)
+#define UVC_PAYLOAD_MAX  640U
+#define UVC_EP_MPS       64U
+#define UVC_HIGHRES_FPS  4UL
+#define UVC_LOWRES_FPS   16UL
+#define UVC_HIGHRES_INTERVAL 2500000UL
+#define UVC_LOWRES_INTERVAL  625000UL
 
 enum UsbRunMode : uint8_t { USB_OFF = 0, USB_MSC = 1, USB_UVC = 2 };
 
@@ -74,14 +79,22 @@ static volatile uint32_t uvcTxCount = 0;
 static volatile uint8_t  uvcAltSet = 0;
 static volatile uint8_t  usbSetupLog[32][8];
 static volatile uint8_t  usbSetupLogIdx = 0;
+static volatile uint32_t uvcSofCount = 0;
+static volatile bool     uvcFrameWaiting = false;
+static volatile bool     uvcStartPending = false;
 static bool     uvcLowRes = false;
 static uint16_t uvcW = 320U, uvcH = 240U;
 static uint32_t uvcFrameBytes = 320UL * 240UL * 2UL;
 static uint8_t  uvcPktBuf[UVC_PKT_MAX];
 static uint16_t uvcLine565[UVC_MAX_W];
 static uint8_t  uvcYuy2Line[UVC_MAX_W * 2U];
+static uint16_t uvcYuvCacheColor[64];
+static uint8_t  uvcYuvCacheY[64], uvcYuvCacheU[64], uvcYuvCacheV[64], uvcYuvCacheValid[64];
 static int16_t  uvcCachedY = -1;
 static uint32_t uvcBytePos = 0;
+static uint32_t uvcFrameStartSof = 0;
+static uint32_t uvcNextFrameSof = 0;
+static uint16_t uvcFrameIntervalFrac = 0;
 static uint8_t  uvcFid = 0;
 static uint16_t uvcControlLength = 0;
 static uint8_t  uvcControlSel = 0;      // 1 = PROBE, 2 = COMMIT (pending SET_CUR)
@@ -95,14 +108,14 @@ static uint8_t  uvcProbe[34] = {
   0x00, 0x00,             // bmHint
   0x01,                   // bFormatIndex
   0x01,                   // bFrameIndex
-  0x80, 0x96, 0x98, 0x00, // dwFrameInterval = 10,000,000 (1 fps)
+  0xA0, 0x25, 0x26, 0x00, // dwFrameInterval = 2,500,000 (4 fps)
   0x00, 0x00,             // wKeyFrameRate
   0x00, 0x00,             // wPFrameRate
   0x00, 0x00,             // wCompQuality
   0x00, 0x00,             // wCompWindowSize
   0x0A, 0x00,             // wDelay = 10 ms
   0x00, 0x58, 0x02, 0x00, // dwMaxVideoFrameSize = 153,600
-  UVC_PKT_MAX, 0x00, 0x00, 0x00, // dwMaxPayloadTransferSize = 162
+  UVC_PKT_MAX & 0xFF, (UVC_PKT_MAX >> 8) & 0xFF, 0x00, 0x00, // dwMaxPayloadTransferSize = 642
   0x00, 0x6C, 0xDC, 0x02, // dwClockFrequency (48 MHz)
   0x03, 0x00, 0x00, 0x00  // bmFramingInfo = FID | EOF
 };
@@ -127,9 +140,9 @@ static const uint8_t mscCfgDesc[32] = {
 static const uint8_t uvcDevDesc[18] = {
   18, 1, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 0x83, 0x04, 0x41, 0x57, 0x00, 0x01, 1, 2, 3, 1
 };
-static uint8_t uvcCfgDesc[167] = {
+static uint8_t uvcCfgDesc[158] = {
   // Configuration (9)
-  9, 2, 167, 0, 2, 1, 0, 0x80, 50,
+  9, 2, 158, 0, 2, 1, 0, 0x80, 50,
   // IAD (8)
   8, 11, 0, 2, 0x0E, 0x03, 0x00, 2,
   // VC Interface 0 (9)
@@ -140,8 +153,8 @@ static uint8_t uvcCfgDesc[167] = {
   17, 0x24, 0x02, 1, 0x01, 0x02, 0, 0, 0,0, 0,0, 0,0, 2, 0,0,
   // VC Output Terminal: USB Streaming (9)
   9, 0x24, 0x03, 2, 0x01, 0x01, 0, 1, 0,
-  // VS Interface 1 Alt 0 (9)
-  9, 4, 1, 0, 0, 0x0E, 0x02, 0x00, 0,
+  // VS Interface 1 Alt 0 (9): the bulk endpoint is active in the only alternate setting
+  9, 4, 1, 0, 1, 0x0E, 0x02, 0x00, 0,
   // VS Input Header (14) - total VS = 77
   14, 0x24, 0x01, 1, 77, 0, 0x81, 0, 2, 0, 0, 0, 1, 0,
   // VS Uncompressed Format: YUY2 (27)
@@ -151,18 +164,16 @@ static uint8_t uvcCfgDesc[167] = {
   // VS Uncompressed Frame (30, starts at byte 115 — patched by uvcConfigureRes)
   30, 0x24, 0x05, 1, 0,
   320 & 0xFF, 320 >> 8, 240 & 0xFF, 240 >> 8,
-  0x00, 0xC0, 0x12, 0x00, // minBitRate = 1,228,800
-  0x00, 0xC0, 0x12, 0x00, // maxBitRate = 1,228,800
+  0x00, 0x00, 0x4B, 0x00, // minBitRate = 4,915,200
+  0x00, 0x00, 0x4B, 0x00, // maxBitRate = 4,915,200
   0x00, 0x58, 0x02, 0x00, // maxVideoFrameBufSize = 153,600
-  0x80, 0x96, 0x98, 0x00, // defaultFrameInterval = 10,000,000 (1 fps)
+  0xA0, 0x25, 0x26, 0x00, // defaultFrameInterval = 2,500,000 (4 fps)
   1,                      // bFrameIntervalType = 1 discrete
-  0x80, 0x96, 0x98, 0x00, // dwFrameInterval[0]
+  0xA0, 0x25, 0x26, 0x00, // dwFrameInterval[0]
   // VS Color Matching: BT.709 primaries/transfer, BT.601 YUY2 matrix
   6, 0x24, 0x0D, 1, 1, 4,
-  // VS Interface 1 Alt 1 (9)
-  9, 4, 1, 1, 1, 0x0E, 0x02, 0x00, 0,
-  // Isochronous IN EP 0x81 (7)
-  7, 5, 0x81, 0x05, UVC_PKT_MAX, 0x00, 1
+  // Bulk IN EP 0x81 (7)
+  7, 5, 0x81, 0x02, UVC_EP_MPS, 0x00, 0
 };
 
 static const uint8_t usbStrLang[4]  = {4, 3, 0x09, 0x04};
@@ -182,14 +193,14 @@ static void usbBuildSerial(void) {
 // Fields that belong to the device in a UVC 1.1 Probe/Commit block. The host may
 // propose anything; the device always answers with values it can actually deliver.
 static void uvcFillDeviceFields(uint8_t *p) {
-  uint32_t interval = uvcLowRes ? 2500000UL : 10000000UL;
+  uint32_t interval = uvcLowRes ? UVC_LOWRES_INTERVAL : UVC_HIGHRES_INTERVAL;
   p[2] = 1;                       // bFormatIndex  (only one format)
   p[3] = 1;                       // bFrameIndex   (only one frame)
   uPut32(&p[4], interval);        // dwFrameInterval
   memset(&p[8], 0, 8);            // wKeyFrameRate, wPFrameRate, wCompQuality, wCompWindowSize
   uPut16(&p[16], 10U);            // wDelay
   uPut32(&p[18], uvcFrameBytes);  // dwMaxVideoFrameSize
-  uPut32(&p[22], UVC_PKT_MAX);    // dwMaxPayloadTransferSize (== EP wMaxPacketSize)
+  uPut32(&p[22], UVC_PKT_MAX);    // Maximum UVC payload transfer; bulk spans multiple USB packets
   uPut32(&p[26], 48000000UL);     // dwClockFrequency
   p[30] = 0x03;                   // bmFramingInfo: FID | EOF
   p[31] = p[32] = p[33] = 0;      // bPreferred/Min/MaxVersion
@@ -200,9 +211,9 @@ static void uvcConfigureRes(bool lowRes) {
   uvcW = lowRes ? 160U : 320U;
   uvcH = lowRes ? 120U : 240U;
   uvcFrameBytes = (uint32_t)uvcW * (uint32_t)uvcH * 2UL;
-  uint32_t fps      = lowRes ? 4UL : 1UL;
+  uint32_t fps      = lowRes ? UVC_LOWRES_FPS : UVC_HIGHRES_FPS;
   uint32_t interval = 10000000UL / fps;
-  uint32_t bitRate  = uvcFrameBytes * 8UL * fps; // 1,228,800 bps
+  uint32_t bitRate  = uvcFrameBytes * 8UL * fps; // 4,915,200 bps
 
   uPut16(&uvcCfgDesc[115 + 5],  uvcW);
   uPut16(&uvcCfgDesc[115 + 7],  uvcH);
@@ -219,6 +230,14 @@ static void uvcConfigureRes(bool lowRes) {
 
 // --- UVC YUY2 Full-UI Packet Builder (Cached Line + Run-Skipping) ---
 static inline void uvcRgb565ToYuv(uint16_t c, uint8_t &Y, uint8_t &U, uint8_t &V) {
+  uint8_t slot = (uint8_t)((c ^ (c >> 6) ^ (c >> 12)) & 63U);
+  if (uvcYuvCacheValid[slot] && uvcYuvCacheColor[slot] == c) {
+    Y = uvcYuvCacheY[slot];
+    U = uvcYuvCacheU[slot];
+    V = uvcYuvCacheV[slot];
+    return;
+  }
+
   int r = ((c >> 11) & 0x1F) << 3, g = ((c >> 5) & 0x3F) << 2, b = (c & 0x1F) << 3;
   int y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
   int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
@@ -226,38 +245,47 @@ static inline void uvcRgb565ToYuv(uint16_t c, uint8_t &Y, uint8_t &U, uint8_t &V
   Y = (uint8_t)(y < 0 ? 0 : (y > 255 ? 255 : y));
   U = (uint8_t)(u < 0 ? 0 : (u > 255 ? 255 : u));
   V = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+  uvcYuvCacheColor[slot] = c;
+  uvcYuvCacheY[slot] = Y;
+  uvcYuvCacheU[slot] = U;
+  uvcYuvCacheV[slot] = V;
+  uvcYuvCacheValid[slot] = 1;
 }
 
 static uint16_t uvcBuildNextPacket(void) {
   uint32_t rowBytes = (uint32_t)uvcW * 2U;
-  uint32_t rowStart = (uvcBytePos / rowBytes) * rowBytes;
   uint32_t rem = uvcFrameBytes - uvcBytePos;
   uint32_t pay = (rem > UVC_PAYLOAD_MAX) ? UVC_PAYLOAD_MAX : rem;
-  uint32_t rowAvail = (rowStart + rowBytes) - uvcBytePos;
-  if (pay > rowAvail) pay = rowAvail;
   bool eof = (uvcBytePos + pay >= uvcFrameBytes);
   uvcPktBuf[0] = 2;
   uvcPktBuf[1] = 0x80U | (uvcFid & 1U) | (eof ? 0x02U : 0x00U);
 
-  uint16_t y = (uint16_t)(rowStart / rowBytes);
-  if ((int16_t)y != uvcCachedY) {
-    if (uvcLowRes) renderUiScanline160(y, uvcLine565);
-    else           renderUiScanline(y, uvcLine565);
-    uint8_t py = 16, pu = 128, pv = 128;
-    uint32_t prevC = 0xFFFFFFFFUL;
-    for (uint16_t i = 0; i < uvcW; ++i) {
-      uint16_t c = uvcLine565[i];
-      if (c != prevC) { uvcRgb565ToYuv(c, py, pu, pv); prevC = c; }
-      uvcYuy2Line[i * 2U]      = py;
-      uvcYuy2Line[i * 2U + 1U] = (i & 1U) ? pv : pu;
+  uint32_t copied = 0;
+  while (copied < pay) {
+    uint32_t rowStart = (uvcBytePos / rowBytes) * rowBytes;
+    uint16_t y = (uint16_t)(rowStart / rowBytes);
+    if ((int16_t)y != uvcCachedY) {
+      if (uvcLowRes) renderUiScanline160(y, uvcLine565);
+      else           renderUiScanline(y, uvcLine565);
+      uint8_t py = 16, pu = 128, pv = 128;
+      uint32_t prevC = 0xFFFFFFFFUL;
+      for (uint16_t i = 0; i < uvcW; ++i) {
+        uint16_t c = uvcLine565[i];
+        if (c != prevC) { uvcRgb565ToYuv(c, py, pu, pv); prevC = c; }
+        uvcYuy2Line[i * 2U]      = py;
+        uvcYuy2Line[i * 2U + 1U] = (i & 1U) ? pv : pu;
+      }
+      uvcCachedY = (int16_t)y;
     }
-    uvcCachedY = (int16_t)y;
+
+    uint32_t srcOff = uvcBytePos - rowStart;
+    uint32_t chunk = rowBytes - srcOff;
+    if (chunk > pay - copied) chunk = pay - copied;
+    memcpy(&uvcPktBuf[2U + copied], &uvcYuy2Line[srcOff], chunk);
+    copied += chunk;
+    uvcBytePos += chunk;
   }
 
-  uint32_t srcOff = uvcBytePos - rowStart;
-  memcpy(&uvcPktBuf[2], &uvcYuy2Line[srcOff], pay);
-
-  uvcBytePos += pay;
   if (eof) { uvcBytePos = 0; uvcCachedY = -1; uvcFid ^= 1U; }
   return (uint16_t)(2U + pay);
 }
@@ -267,6 +295,18 @@ static void uvcSendNextInIsr(PCD_HandleTypeDef *p) {
   uvcTxCount++;
   uint16_t len = uvcBuildNextPacket();
   HAL_PCD_EP_Transmit(p, 0x81, uvcPktBuf, len);
+}
+
+static void uvcScheduleNextFrame(void) {
+  uint32_t interval = uvcLowRes ? UVC_LOWRES_INTERVAL : UVC_HIGHRES_INTERVAL;
+  uint32_t intervalMs = interval / 10000UL;
+  uvcFrameIntervalFrac += (uint16_t)(interval % 10000UL);
+  if (uvcFrameIntervalFrac >= 10000U) {
+    intervalMs++;
+    uvcFrameIntervalFrac -= 10000U;
+  }
+  uvcNextFrameSof = uvcFrameStartSof + intervalMs;
+  uvcFrameWaiting = true;
 }
 
 // --- Virtual FAT16 ---
@@ -419,6 +459,7 @@ static void mscHandleCbw(const uint8_t *cbw, uint32_t len) {
 extern "C" void HAL_PCD_ResetCallback(PCD_HandleTypeDef *p) {
   usbConfig = 0; botState = BOT_IDLE; ep0TxRem = 0; mscNeedSector = false;
   uvcStreaming = false; uvcTxCount = 0; uvcAltSet = 0; usbSetupLogIdx = 0;
+  uvcFrameWaiting = false; uvcStartPending = false; uvcSofCount = 0;
   uvcCachedY = -1; uvcControlPending = false; uvcEndpointOpen = false; uvcVcError = 0;
   memcpy(uvcProbe, uvcProbeDef, sizeof(uvcProbe)); memcpy(uvcCommit, uvcProbeDef, sizeof(uvcCommit));
   HAL_PCD_EP_Open(p, 0x00, 64, EP_TYPE_CTRL);
@@ -493,6 +534,16 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
         HAL_PCD_EP_ClrStall(p, (uint8_t)wIdx);
         if (botState == BOT_STALLED && (uint8_t)wIdx == stalledEp) mscSendCsw(1);
         else if (botState == BOT_IDLE && (uint8_t)wIdx == 0x01) HAL_PCD_EP_Receive(p, 0x01, ep1OutBuf, 64);
+      } else if ((bmReq & 0x1F) == 2 && wVal == 0 && usbRunMode == USB_UVC &&
+                 (uint8_t)wIdx == 0x81) {
+        uvcStreaming = false; uvcStartPending = false; uvcFrameWaiting = false;
+        uvcBytePos = 0; uvcFid = 0; uvcCachedY = -1;
+        if (uvcEndpointOpen) {
+          HAL_PCD_EP_Close(p, 0x81);
+          uvcEndpointOpen = false;
+        }
+        uvcEndpointOpen = HAL_PCD_EP_Open(p, 0x81, UVC_EP_MPS, EP_TYPE_BULK) == HAL_OK;
+        HAL_PCD_EP_ClrStall(p, 0x81);
       }
       ep0Ack(); break;
     case 0x03: ep0Ack(); break;
@@ -526,9 +577,11 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
             uvcEndpointOpen = false;
           }
           uvcStreaming = false; uvcAltSet = 0; uvcCachedY = -1;
+          uvcFrameWaiting = false; uvcStartPending = false;
+          uvcEndpointOpen = HAL_PCD_EP_Open(p, 0x81, UVC_EP_MPS, EP_TYPE_BULK) == HAL_OK;
         }
       } else if (usbRunMode == USB_UVC) {
-        uvcStreaming = false; uvcAltSet = 0;
+        uvcStreaming = false; uvcAltSet = 0; uvcFrameWaiting = false; uvcStartPending = false;
         if (uvcEndpointOpen) {
           HAL_PCD_EP_Close(p, 0x81);
           uvcEndpointOpen = false;
@@ -536,32 +589,15 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
       }
       ep0Ack(); break;
     case 0x0A: // GET_INTERFACE
-      ep0Buf[0] = (usbRunMode == USB_UVC && wIdx == 1 && uvcStreaming) ? 1 : 0;
+      ep0Buf[0] = 0;
       ep0Send(ep0Buf, 1, wLen);
       break;
     case 0x0B: // SET_INTERFACE
-      if (usbRunMode == USB_UVC && ((wIdx == 1 && wVal > 1U) || (wIdx == 0 && wVal != 0U) || wIdx > 1U)) { ep0Stall(); break; }
+      if (usbRunMode == USB_UVC && ((wIdx == 1 && wVal != 0U) || (wIdx == 0 && wVal != 0U) || wIdx > 1U)) { ep0Stall(); break; }
       if (usbRunMode == USB_UVC && wIdx == 1) {
-        uvcAltSet = (uint8_t)wVal;
-        if (wVal == 1) {
-          if (!uvcEndpointOpen) {
-            HAL_PCD_EP_Open(p, 0x81, UVC_PKT_MAX, EP_TYPE_ISOC);
-            uvcEndpointOpen = true;
-          }
-          uvcStreaming = true;
-        } else {
-          uvcStreaming = false;
-          if (uvcEndpointOpen) {
-            HAL_PCD_EP_Close(p, 0x81);
-            uvcEndpointOpen = false;
-          }
-        }
-        uvcBytePos = 0; uvcFid = 0; uvcCachedY = -1;
+        uvcAltSet = 0;
       }
       ep0Ack();
-      if (usbRunMode == USB_UVC && wIdx == 1 && uvcStreaming) {
-        uvcSendNextInIsr(p);
-      }
       break;
     default: ep0Stall(); break;
   }
@@ -570,12 +606,22 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
 extern "C" void HAL_PCD_DataInStageCallback(PCD_HandleTypeDef *p, uint8_t epnum) {
   if (epnum == 0) {
     if (ep0TxRem > 0) ep0SendNext();
-    else ep0PrepareNextSetup(p);
+    else {
+      ep0PrepareNextSetup(p);
+      if (usbRunMode == USB_UVC && uvcStartPending && uvcEndpointOpen) {
+        uvcStartPending = false;
+        uvcStreaming = true;
+        uvcFrameWaiting = false; uvcFrameIntervalFrac = 0; uvcFrameStartSof = uvcSofCount;
+        uvcBytePos = 0; uvcFid = 0; uvcCachedY = -1;
+        uvcSendNextInIsr(p);
+      }
+    }
     return;
   }
   if (epnum != 1) return;
   if (usbRunMode == USB_UVC) {
-    uvcSendNextInIsr(p);
+    if (uvcBytePos == 0) uvcScheduleNextFrame();
+    else uvcSendNextInIsr(p);
     return;
   }
   if (botState == BOT_DATA_IN) {
@@ -591,8 +637,14 @@ extern "C" void HAL_PCD_DataInStageCallback(PCD_HandleTypeDef *p, uint8_t epnum)
   }
 }
 
-extern "C" void HAL_PCD_ISOINIncompleteCallback(PCD_HandleTypeDef *p, uint8_t epnum) {
-  if (usbRunMode == USB_UVC && epnum == 1 && uvcStreaming) uvcSendNextInIsr(p);
+extern "C" void HAL_PCD_SOFCallback(PCD_HandleTypeDef *p) {
+  if (usbRunMode != USB_UVC) return;
+  uint32_t sof = ++uvcSofCount;
+  if (uvcStreaming && uvcFrameWaiting && (int32_t)(sof - uvcNextFrameSof) >= 0) {
+    uvcFrameWaiting = false;
+    uvcFrameStartSof = sof;
+    uvcSendNextInIsr(p);
+  }
 }
 
 extern "C" void HAL_PCD_DataOutStageCallback(PCD_HandleTypeDef *p, uint8_t epnum) {
@@ -609,7 +661,10 @@ extern "C" void HAL_PCD_DataOutStageCallback(PCD_HandleTypeDef *p, uint8_t epnum
       }
       dst[0] = uvcRx[0]; dst[1] = uvcRx[1];   // keep the host's bmHint, everything else is ours
       uvcFillDeviceFields(dst);
-      if (uvcControlSel == 2) memcpy(uvcProbe, uvcCommit, sizeof(uvcProbe));
+      if (uvcControlSel == 2) {
+        memcpy(uvcProbe, uvcCommit, sizeof(uvcProbe));
+        uvcStartPending = true;
+      }
       ep0Ack();
     }
     return;
@@ -634,6 +689,7 @@ static bool usbStart(UsbRunMode mode) {
   usbRunMode = mode; usbConfig = 0; botState = BOT_IDLE;
   ep0TxRem = 0; mscNeedSector = false;
   uvcStreaming = false; uvcTxCount = 0; uvcAltSet = 0; usbSetupLogIdx = 0;
+  uvcFrameWaiting = false; uvcStartPending = false; uvcSofCount = 0;
   uvcCachedY = -1; uvcControlPending = false; uvcEndpointOpen = false;
   usbBuildSerial();
 
@@ -658,7 +714,7 @@ static bool usbStart(UsbRunMode mode) {
   if (mode == USB_UVC) {
     HAL_PCDEx_PMAConfig(&hpcd, 0x00, PCD_SNG_BUF, 0x020);
     HAL_PCDEx_PMAConfig(&hpcd, 0x80, PCD_SNG_BUF, 0x060);
-    HAL_PCDEx_PMAConfig(&hpcd, 0x81, PCD_DBL_BUF, (0x0A0UL << 16) | 0x150UL);
+    HAL_PCDEx_PMAConfig(&hpcd, 0x81, PCD_SNG_BUF, 0x0A0UL);
   } else {
     HAL_PCDEx_PMAConfig(&hpcd, 0x00, PCD_SNG_BUF, 0x040);
     HAL_PCDEx_PMAConfig(&hpcd, 0x80, PCD_SNG_BUF, 0x080);
@@ -681,6 +737,7 @@ static void usbStop(void) {
   usbPullup(false);
   usbRunMode = USB_OFF; usbConfig = 0; ep0TxRem = 0;
   mscNeedSector = false; uvcStreaming = false; uvcTxCount = 0; uvcAltSet = 0;
+  uvcFrameWaiting = false; uvcStartPending = false;
   uvcCachedY = -1; uvcControlPending = false; uvcEndpointOpen = false;
 }
 

@@ -11,11 +11,13 @@ The firmware drives a 320x240 LCD, reads an MLX90640 thermal sensor, stores capt
 - 320x240 LCD driven through a bit-banged parallel LCD controller interface (custom `writeCmd`/`writeData`/`setWindow` helpers).
 - Built-in 5x7 font and RGB565 color palette LUTs (Rainbow, Ironbow, WhiteHot, Lava).
 - Crosshair overlay modes (ALL / CENTER / MIN-MAX / OFF), 0 deg / 180 deg rotation, HUD overlay modes (Full / Minimal / Off).
+- Live updates repaint only the changing thermal-image region and HUD; static margins and the palette bar are left untouched to reduce LCD bus work without reducing image resolution.
 
 ### Thermal sensing (MLX90640)
 
 - MLX90640 on a software I2C bus (bit-banged, address 0x33).
-- Calibration (832 words) read from the sensor EEPROM; two 768-word subpages are consumed to build the 768-pixel temperature grid.
+- Calibration (832 words) read from the sensor EEPROM; two 768-word subpages are consumed to build each 768-pixel thermal image. The full-image rate is half the sensor subpage refresh rate.
+- The settings menu selects the nominal full-image rate; the live HUD reports the measured rate of completed thermal images.
 - Min/max tracking, center-pixel readout, emissivity setting (50..100 %), optional denoise (3x3 box filter + temporal smoothing), Celsius/Fahrenheit toggle, auto/locked temperature scale.
 - Crosshair MIN/MAX positions are derived from the fixed-point grid (tFixed) extrema, matching the rendered values.
 - Battery percentage is cached; it is re-read from the battery ADC at most once every 8 committed frames.
@@ -29,13 +31,13 @@ The firmware drives a 320x240 LCD, reads an MLX90640 thermal sensor, stores capt
 
 ### Settings
 
-- 15 settings persisted in flash (magic 0x54485233, CRC-checked). Defaults: 4 Hz refresh, 18-bit resolution, crosshair ALL, Rainbow palette, Celsius, 0 deg, Full HUD, 95% emissivity, MSC USB, auto scale, denoise on, normal UVC, 320x240 @ 1 fps.
+- 15 settings persisted in flash (magic 0x54485233, CRC-checked). Defaults: 2 Hz full-image rate (4 Hz sensor subpage refresh), 18-bit resolution, crosshair ALL, Rainbow palette, Celsius, 0 deg, Full HUD, 95% emissivity, MSC USB, auto scale, denoise on, normal UVC, 320x240 @ 4 fps.
 - Settings menu: B1 short cycles the selection, B2 short edits the value, hold exits and saves.
 
 ### USB
 
 - MSC mode: virtual FAT16 (volume "THERMALCAM") exposing the saved images as `IMG_000.BMP`, `IMG_001.BMP`, ...
-- UVC mode: UVC 1.1, uncompressed YUY2, 320x240 @ 1 fps or 160x120 @ 4 fps, with optional mirroring.
+- UVC mode: UVC 1.1, uncompressed YUY2 over USB bulk, 320x240 @ 4 fps or 160x120 @ 16 fps, with optional mirroring.
 
 ## Hardware
 
@@ -65,7 +67,7 @@ The firmware drives a 320x240 LCD, reads an MLX90640 thermal sensor, stores capt
 
 15 items, cycled with B1 short, edited with B2 short:
 
-1. Refresh Rate: 0.5Hz, 1Hz, 2Hz, 4Hz, 8Hz, 16Hz, 32Hz, 64Hz
+1. Full Image Rate: 0.25Hz, 0.5Hz, 1Hz, 2Hz, 4Hz, 8Hz, 16Hz, 32Hz
 2. ADC Resolution: 16-bit, 17-bit, 18-bit, 19-bit
 3. Crosshair: ALL, CENTER, MIN/MAX, OFF
 4. Palette: Rainbow, Ironbow, WhiteHot, Lava
@@ -76,7 +78,7 @@ The firmware drives a 320x240 LCD, reads an MLX90640 thermal sensor, stores capt
 9. Temp Scale: Auto / Locked
 10. Denoise: On / Off
 11. USB Mode: USB MSC / UVC Cam
-12. UVC Res: 320x240 @ 1 fps / 160x120 @ 4 fps
+12. UVC Res: 320x240 @ 4 fps / 160x120 @ 16 fps
 13. UVC Flip: Normal / Mirror
 14. Gallery: view saved images
 15. Clear All Images: press B2 to erase all
@@ -92,8 +94,9 @@ The firmware drives a 320x240 LCD, reads an MLX90640 thermal sensor, stores capt
 ### UVC mode (USB webcam)
 
 - UVC 1.1, uncompressed YUY2.
-- Frame interval: 10,000,000 ns (1 fps for 320x240; 2,500,000 ns for 4 fps at 160x120).
-- Packets: 2-byte header + up to 160 payload bytes (80 pixels per packet).
+- Frame interval: 2,500,000 (4 fps for 320x240); 625,000 (16 fps for 160x120), in 100 ns units.
+- The sensor refresh is temporarily set to twice the selected stream frame rate (two sensor subpages per full image), then restored to its configured rate when UVC stops.
+- Bulk endpoint on streaming alternate setting 0: 64-byte USB packets carry UVC payload transfers of up to 642 bytes (2-byte header + 640 image bytes) from an SRAM buffer. Frame starts are paced from USB SOF timing.
 - The uncompressed YUY2 stream includes a color-matching descriptor for its BT.601 YUV matrix.
 - Emitted frames are the LCD-rendered images (including HUD overlays), produced by the scanline render functions; UVC Flip mirrors the frame.
 
