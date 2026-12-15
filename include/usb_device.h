@@ -31,7 +31,7 @@ extern void renderUiScanline160(uint16_t y, uint16_t *line565);
 
 // UVC 1.1 Uncompressed YUY2 (320x240 @ 1 fps or native 160x120 @ 4 fps)
 #define UVC_MAX_W        320U
-#define UVC_PKT_MAX      162U // 2B header + 160B payload (80 px)
+#define UVC_PKT_MAX      162U // 2B header + up to 160B payload (80 px * 2B)
 #define UVC_PAYLOAD_MAX  160U
 
 enum UsbRunMode : uint8_t { USB_OFF = 0, USB_MSC = 1, USB_UVC = 2 };
@@ -182,7 +182,7 @@ static void uvcConfigureRes(bool lowRes) {
 
 // --- UVC YUY2 Full-UI Packet Builder (Cached Line + Run-Skipping) ---
 static inline void uvcRgb565ToYuv(uint16_t c, uint8_t &Y, uint8_t &U, uint8_t &V) {
-  int r = (c >> 8) & 0xF8, g = (c >> 3) & 0xFC, b = (c << 3) & 0xF8;
+  int r = (c >> 8) & 0x1F, g = (c >> 3) & 0x3F, b = c & 0x1F;
   int y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
   int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
   int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
@@ -192,35 +192,36 @@ static inline void uvcRgb565ToYuv(uint16_t c, uint8_t &Y, uint8_t &U, uint8_t &V
 }
 
 static uint16_t uvcBuildNextPacket(void) {
+  // YUY2 frame: 2 bytes per pixel pair (Y0, U0, Y1, V1)
+  uint32_t rowBytes = (uint32_t)uvcW * 2U;
+  uint32_t rowStart = (uvcBytePos / rowBytes) * rowBytes;
   uint32_t rem = uvcFrameBytes - uvcBytePos;
   uint32_t pay = (rem > UVC_PAYLOAD_MAX) ? UVC_PAYLOAD_MAX : rem;
+  uint32_t rowAvail = (rowStart + rowBytes) - uvcBytePos; // bytes left in current row
+  if (pay > rowAvail) pay = rowAvail; // keep the packet inside the current row
   bool eof = (uvcBytePos + pay >= uvcFrameBytes);
   uvcPktBuf[0] = 2; // bHeaderLength
   uvcPktBuf[1] = 0x80U | (uvcFid & 1U) | (eof ? 0x02U : 0x00U); // EOH | FID | EOF
 
-  uint32_t pxIdx = uvcBytePos >> 1;
-  uint16_t y = (uint16_t)(pxIdx / uvcW);
-  uint16_t x = (uint16_t)(pxIdx % uvcW);
-
+  // Make sure the row containing uvcBytePos is rendered and converted to YUY2 bytes
+  uint16_t y = (uint16_t)(rowStart / rowBytes);
   if ((int16_t)y != uvcCachedY) {
     if (uvcLowRes) renderUiScanline160(y, uvcLine565);
     else           renderUiScanline(y, uvcLine565);
-    uint16_t prevC = 0xFFFF;
     uint8_t py = 16, pu = 128, pv = 128;
-    for (uint16_t i = 0; i < uvcW; i += 2U) {
-      uint16_t c0 = uvcLine565[i], c1 = uvcLine565[i + 1U];
-      if (c0 != prevC) { uvcRgb565ToYuv(c0, py, pu, pv); prevC = c0; }
-      uint8_t y0 = py, u0 = pu, v0 = pv;
-      if (c1 != prevC) { uvcRgb565ToYuv(c1, py, pu, pv); prevC = c1; }
-      uvcYuy2Line[i * 2U]      = y0;
-      uvcYuy2Line[i * 2U + 1U] = u0;
-      uvcYuy2Line[i * 2U + 2U] = py;
-      uvcYuy2Line[i * 2U + 3U] = v0;
+    uint16_t prevC = 0xFFFF;
+    for (uint16_t i = 0; i < uvcW; ++i) {
+      uint16_t c = uvcLine565[i];
+      if (c != prevC) { uvcRgb565ToYuv(c, py, pu, pv); prevC = c; }
+      uvcYuy2Line[i * 2U]      = py;
+      uvcYuy2Line[i * 2U + 1U] = (i & 1U) ? pv : pu;
     }
     uvcCachedY = (int16_t)y;
   }
 
-  memcpy(&uvcPktBuf[2], &uvcYuy2Line[x * 2U], pay);
+  // Copy the next `pay` YUY2 bytes from the row buffer
+  uint32_t srcOff = uvcBytePos - rowStart;
+  memcpy(&uvcPktBuf[2], &uvcYuy2Line[srcOff], pay);
 
   uvcBytePos += pay;
   if (eof) { uvcBytePos = 0; uvcCachedY = -1; uvcFid ^= 1U; }

@@ -17,11 +17,14 @@ The firmware drives a 320x240 LCD, reads an MLX90640 thermal sensor, stores capt
 - MLX90640 on a software I2C bus (bit-banged, address 0x33).
 - Calibration (832 words) read from the sensor EEPROM; two 768-word subpages are consumed to build the 768-pixel temperature grid.
 - Min/max tracking, center-pixel readout, emissivity setting (50..100 %), optional denoise (3x3 box filter + temporal smoothing), Celsius/Fahrenheit toggle, auto/locked temperature scale.
+- Crosshair MIN/MAX positions are derived from the fixed-point grid (tFixed) extrema, matching the rendered values.
+- Battery percentage is cached; it is re-read from the battery ADC at most once every 8 committed frames.
 
 ### Images
 
 - Up to 71 images, each a BMP (54-byte file header + 320x240x3 pixels) stored in the XT25F128B SPI flash (SPI1, CS = PA4).
 - Slots are 233472 bytes; image data starts at flash offset 0x10000.
+- Image flash helpers (`flashRead`, `flashEraseSector`, `flashProgramPage`) abort early if the SPI status indicates an error (CRCERR/MODF/OVR).
 - Save with B1 short; browse in the on-device gallery; delete with B2 long in the gallery or "Clear All Images" in the settings menu.
 
 ### Settings
@@ -56,6 +59,7 @@ The firmware drives a 320x240 LCD, reads an MLX90640 thermal sensor, stores capt
 | B2 long | Open USB mode (MSC or UVC) | - | Delete current image | Exit (hold any button) |
 
 - Long-press threshold: 500 ms. B1 fires when the ADC is below `BTN_SAVE_MAX` (1500); B2 fires when the ADC drop from idle exceeds `BTN_USB_MIN_DROP` (150).
+- Button polling: buttons are polled by `takeButtonEvent()` each loop iteration, plus while waiting for an MLX subpage in `mlxWaitAndReadSubpage()`; there is no duplicate polling in the main loop.
 
 ## Settings menu
 
