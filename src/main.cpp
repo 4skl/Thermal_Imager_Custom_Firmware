@@ -654,7 +654,7 @@ static void buildPaletteLut(uint8_t pal) {
       g = (v < 64) ? 0 : ((v < 192) ? (v - 64) * 2 : 255);
       b = (v < 192) ? 0 : (v - 192) * 4;
     }
-    rgb565Lut[v] = (uint16_t)(((r & 0x1FU) << 8) | ((g & 0x3FU) << 3) | (b & 0x1FU));
+    rgb565Lut[v] = (uint16_t)(((r & 0xF8U) << 8) | ((g & 0xFCU) << 3) | (b >> 3));
   }
 }
 
@@ -805,7 +805,7 @@ static bool saveBmpToFlash(void) {
     renderUiScanline((uint16_t)y, line565);
     for (uint16_t x = 0; x < LCD_W; ++x) {
       uint16_t c = line565[x];
-      uint8_t bgr[3] = {(uint8_t)(c & 0x1FU), (uint8_t)((c >> 3) & 0x3FU), (uint8_t)((c >> 8) & 0x1FU)};
+      uint8_t bgr[3] = {(uint8_t)((c & 0x1FU) << 3), (uint8_t)((c >> 3) & 0xFCU), (uint8_t)((c >> 8) & 0xF8U)};
       for (int k = 0; k < 3; ++k) {
         page[pIdx++] = bgr[k];
         if (pIdx == 256U) { flashProgramPage(writeAddr, page, 256U); writeAddr += 256U; pIdx = 0; }
@@ -829,7 +829,7 @@ static void displayBmpFromFlash(uint16_t slot) {
     GPIOA->BRR = (1U << 3); setWindow(0, (uint16_t)y, LCD_W - 1, (uint16_t)y); GPIOA->BSRR = (1U << 2);
     for (uint16_t x = 0; x < LCD_W; ++x) {
       uint8_t b = rowBgr[x*3], g = rowBgr[x*3+1], r = rowBgr[x*3+2];
-      writeBus((uint16_t)(((r & 0x1FU) << 8) | ((g & 0x3FU) << 3) | (b & 0x1FU)));
+      writeBus((uint16_t)(((r & 0xF8U) << 8) | ((g & 0xFCU) << 3) | (b >> 3)));
     }
     GPIOA->BSRR = (1U << 3);
   }

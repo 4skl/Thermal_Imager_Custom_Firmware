@@ -195,7 +195,7 @@ static void uvcApplyProbeSettings(void) {
 
 // --- UVC YUY2 Full-UI Packet Builder (Cached Line + Run-Skipping) ---
 static inline void uvcRgb565ToYuv(uint16_t c, uint8_t &Y, uint8_t &U, uint8_t &V) {
-  int r = (c >> 8) & 0x1F, g = (c >> 3) & 0x3F, b = c & 0x1F;
+  int r = ((c >> 8) & 0x1F) << 3, g = ((c >> 3) & 0x3F) << 2, b = (c & 0x1F) << 3;
   int y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
   int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
   int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
