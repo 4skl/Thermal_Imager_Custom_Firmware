@@ -79,6 +79,9 @@ static uint8_t  uvcYuy2Line[UVC_MAX_W * 2U];
 static int16_t  uvcCachedY = -1;
 static uint32_t uvcBytePos = 0;
 static uint8_t  uvcFid = 0;
+static uint16_t uvcControlLength = 0;
+static bool     uvcControlPending = false;
+static bool     uvcEndpointOpen = false;
 static uint8_t  uvcProbe[34] = {
   0x00, 0x00,             // bmHint
   0x01,                   // bFormatIndex
@@ -178,6 +181,16 @@ static void uvcConfigureRes(bool lowRes) {
 
   uPut32(&uvcProbe[4],  interval);
   uPut32(&uvcProbe[18], uvcFrameBytes);
+}
+
+static void uvcApplyProbeSettings(void) {
+  uint32_t interval = uvcLowRes ? 2500000UL : 10000000UL;
+  uvcProbe[2] = 1;
+  uvcProbe[3] = 1;
+  uPut32(&uvcProbe[4], interval);
+  uPut32(&uvcProbe[18], uvcFrameBytes);
+  uPut32(&uvcProbe[22], UVC_PKT_MAX);
+  uPut32(&uvcProbe[26], 48000000UL);
 }
 
 // --- UVC YUY2 Full-UI Packet Builder (Cached Line + Run-Skipping) ---
@@ -378,7 +391,7 @@ static void mscHandleCbw(const uint8_t *cbw, uint32_t len) {
 // --- HAL PCD Callbacks ---
 extern "C" void HAL_PCD_ResetCallback(PCD_HandleTypeDef *p) {
   usbConfig = 0; botState = BOT_IDLE; ep0TxRem = 0; mscNeedSector = false;
-  uvcStreaming = false; uvcCachedY = -1;
+  uvcStreaming = false; uvcCachedY = -1; uvcControlPending = false; uvcEndpointOpen = false;
   HAL_PCD_EP_Open(p, 0x00, 64, EP_TYPE_CTRL);
   HAL_PCD_EP_Open(p, 0x80, 64, EP_TYPE_CTRL);
 }
@@ -387,6 +400,7 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
   const uint8_t *s = (const uint8_t *)p->Setup;
   uint8_t bmReq = s[0], bReq = s[1];
   uint16_t wVal = s[2] | (s[3] << 8), wIdx = s[4] | (s[5] << 8), wLen = s[6] | (s[7] << 8);
+  uvcControlPending = false;
 
   if ((bmReq & 0x60) == 0x20) {
     if (usbRunMode == USB_MSC) {
@@ -399,7 +413,10 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
     } else if (usbRunMode == USB_UVC) {
       if ((wIdx & 0xFF) == 1 && ((wVal >> 8) == 1 || (wVal >> 8) == 2)) {
         if (bReq == 0x01) { // SET_CUR (Probe/Commit)
-          HAL_PCD_EP_Receive(p, 0x00, uvcProbe, (wLen > 34U) ? 34U : wLen);
+          if (wLen != 26U && wLen != 34U) { ep0Stall(); return; }
+          uvcControlLength = wLen;
+          uvcControlPending = true;
+          HAL_PCD_EP_Receive(p, 0x00, uvcProbe, uvcControlLength);
         } else if (bReq == 0x81 || bReq == 0x82 || bReq == 0x83 || bReq == 0x87) { // GET_CUR/MIN/MAX/DEF
           ep0Send(uvcProbe, 34, wLen);
         } else if (bReq == 0x85) { // GET_LEN
@@ -448,14 +465,35 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
           botState = BOT_IDLE; readActive = false; mscNeedSector = false;
           HAL_PCD_EP_Receive(p, 0x01, ep1OutBuf, 64);
         } else if (usbRunMode == USB_UVC) {
-          HAL_PCD_EP_Open(p, 0x81, UVC_PKT_MAX, EP_TYPE_ISOC);
+          if (uvcEndpointOpen) {
+            HAL_PCD_EP_Close(p, 0x81);
+            uvcEndpointOpen = false;
+          }
           uvcStreaming = false; uvcCachedY = -1;
+        }
+      } else if (usbRunMode == USB_UVC) {
+        uvcStreaming = false;
+        if (uvcEndpointOpen) {
+          HAL_PCD_EP_Close(p, 0x81);
+          uvcEndpointOpen = false;
         }
       }
       ep0Ack(); break;
     case 0x0B: // SET_INTERFACE
       if (usbRunMode == USB_UVC && wIdx == 1) {
-        uvcStreaming = (wVal == 1);
+        if (wVal == 1) {
+          if (!uvcEndpointOpen) {
+            HAL_PCD_EP_Open(p, 0x81, UVC_PKT_MAX, EP_TYPE_ISOC);
+            uvcEndpointOpen = true;
+          }
+          uvcStreaming = true;
+        } else {
+          uvcStreaming = false;
+          if (uvcEndpointOpen) {
+            HAL_PCD_EP_Close(p, 0x81);
+            uvcEndpointOpen = false;
+          }
+        }
         uvcBytePos = 0; uvcFid = 0; uvcCachedY = -1;
         if (uvcStreaming) uvcSendNextInIsr(p);
       }
@@ -493,7 +531,18 @@ extern "C" void HAL_PCD_ISOINIncompleteCallback(PCD_HandleTypeDef *p, uint8_t ep
 }
 
 extern "C" void HAL_PCD_DataOutStageCallback(PCD_HandleTypeDef *p, uint8_t epnum) {
-  if (epnum == 0) { ep0Ack(); return; }
+  if (epnum == 0) {
+    if (uvcControlPending) {
+      uint32_t rxLen = HAL_PCD_EP_GetRxCount(p, 0x00);
+      uvcControlPending = false;
+      if (rxLen != uvcControlLength) {
+        HAL_PCD_EP_SetStall(p, 0x00);
+        return;
+      }
+      uvcApplyProbeSettings();
+    }
+    ep0Ack(); return;
+  }
   if (epnum != 1 || usbRunMode != USB_MSC) return;
   uint32_t rxLen = HAL_PCD_EP_GetRxCount(p, 0x01);
   if (botState == BOT_IDLE) mscHandleCbw(ep1OutBuf, rxLen);
@@ -513,7 +562,7 @@ static bool usbStart(UsbRunMode mode) {
   if (usbRunMode != USB_OFF) return true;
   usbRunMode = mode; usbConfig = 0; botState = BOT_IDLE;
   ep0TxRem = 0; mscNeedSector = false;
-  uvcStreaming = false; uvcCachedY = -1;
+  uvcStreaming = false; uvcCachedY = -1; uvcControlPending = false; uvcEndpointOpen = false;
   usbBuildSerial();
 
   uint32_t sys = HAL_RCC_GetSysClockFreq();
@@ -559,7 +608,7 @@ static void usbStop(void) {
   __HAL_RCC_USB_CLK_DISABLE();
   usbPullup(false);
   usbRunMode = USB_OFF; usbConfig = 0; ep0TxRem = 0;
-  mscNeedSector = false; uvcStreaming = false; uvcCachedY = -1;
+  mscNeedSector = false; uvcStreaming = false; uvcCachedY = -1; uvcControlPending = false; uvcEndpointOpen = false;
 }
 
 static void usbPoll(void) {
