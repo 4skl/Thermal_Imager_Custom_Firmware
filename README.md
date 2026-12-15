@@ -11,13 +11,14 @@ The firmware drives a 320x240 LCD, reads an MLX90640 thermal sensor, stores capt
 - 320x240 LCD driven through a bit-banged parallel LCD controller interface (custom `writeCmd`/`writeData`/`setWindow` helpers).
 - Built-in 5x7 font and RGB565 color palette LUTs (Rainbow, Ironbow, WhiteHot, Lava).
 - Crosshair overlay modes (ALL / CENTER / MIN-MAX / OFF), 0 deg / 180 deg rotation, HUD overlay modes (Full / Minimal / Off).
-- Live updates repaint only the changing thermal-image region and HUD; static margins and the palette bar are left untouched to reduce LCD bus work without reducing image resolution.
+- The live LCD maps all 32x24 samples through 4x spatial interpolation into 2x2 display blocks, and updates only the thermal image and HUD; static margins and palette bar are left untouched to reduce LCD bus work. UVC retains its full interpolated renderer.
 
 ### Thermal sensing (MLX90640)
 
 - MLX90640 on a software I2C bus (bit-banged, address 0x33).
 - Calibration (832 words) read from the sensor EEPROM; two 768-word subpages are consumed to build each 768-pixel thermal image. The full-image rate is half the sensor subpage refresh rate.
 - The settings menu selects the nominal full-image rate; the live HUD reports the measured rate of completed thermal images.
+- Live mode caps the 32 Hz target at a 16 Hz sensor full-image setting to avoid subpage aliasing on the MCU; UVC mode still configures the sensor for its selected stream rate.
 - Min/max tracking, center-pixel readout, emissivity setting (50..100 %), optional denoise (3x3 box filter + temporal smoothing), Celsius/Fahrenheit toggle, auto/locked temperature scale.
 - Crosshair MIN/MAX positions are derived from the fixed-point grid (tFixed) extrema, matching the rendered values.
 - Battery percentage is cached; it is re-read from the battery ADC at most once every 8 committed frames.

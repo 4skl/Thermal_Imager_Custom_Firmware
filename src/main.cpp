@@ -126,7 +126,7 @@ static uint32_t lastLiveButtonPollMs = 0;
 static bool btnLongFired = false;
 static BtnEvent pendingEv = EV_NONE;
 
-static const char * const IMAGE_RATE_STR[] = {"0.25Hz","0.5Hz","1Hz","2Hz","4Hz","8Hz","16Hz","32Hz"};
+static const char * const IMAGE_RATE_STR[] = {"0.25Hz","0.5Hz","1Hz","2Hz","4Hz","8Hz","16Hz","32Hz cap16"};
 static const char * const RES_STR[]   = {"16-bit","17-bit","18-bit","19-bit"};
 static const char * const RES_SHORT[] = {"16b","17b","18b","19b"};
 static const char * const XH_STR[]    = {"ALL","CENTER","MIN/MAX","OFF"};
@@ -339,7 +339,8 @@ static bool applyMlxConfigAtRefreshRate(uint8_t refreshRate) {
 }
 
 static bool applyMlxConfig(void) {
-  return applyMlxConfigAtRefreshRate(cfg.refreshRate);
+  uint8_t liveRefreshRate = (cfg.refreshRate > 6U) ? 6U : cfg.refreshRate;
+  return applyMlxConfigAtRefreshRate(liveRefreshRate);
 }
 
 static uint8_t mlxRefreshRateForUvcFps(uint32_t fps) {
@@ -747,6 +748,78 @@ static void drawTextFixed(uint16_t x, uint16_t y, const char *s, uint16_t charCo
     else ch = ' ';
     drawChar(x + i * 6U, y, ch, fg, bg);
   }
+}
+static void drawLiveCrosshair(int cx, int cy, uint16_t color) {
+  if (cx < 4) cx = 4;
+  if (cy < 4) cy = 4;
+  if (cx > 315) cx = 315;
+  if (cy > 235) cy = 235;
+  fillRect((uint16_t)(cx - 4), (uint16_t)cy, 9U, 1U, color);
+  fillRect((uint16_t)cx, (uint16_t)(cy - 4), 1U, 9U, color);
+}
+static void renderLiveThermal2xBlocks(void) {
+  GPIOA->BRR = (1U << 3);
+  setWindow(4U, 24U, 259U, 215U);
+  GPIOA->BSRR = (1U << 2);
+  for (uint16_t row = 0; row < 24U; ++row) {
+    uint16_t nextRow = (row < 23U) ? (uint16_t)(row + 1U) : row;
+    const int16_t *r0 = &tFixed[row * 32U];
+    const int16_t *r1 = &tFixed[nextRow * 32U];
+    for (uint16_t sy = 0; sy < 8U; sy += 2U) {
+      uint16_t rowColors[128];
+      uint16_t outCol = 0;
+      uint16_t wy0 = (uint16_t)(8U - sy);
+      for (uint16_t col = 0; col < 32U; ++col) {
+        uint16_t sc = (uint16_t)(31U - col);
+        uint16_t sn = (sc > 0U) ? (uint16_t)(sc - 1U) : 0U;
+        int32_t v0 = (r0[sc] * wy0 + r1[sc] * sy) >> 3;
+        int32_t v1 = (r0[sn] * wy0 + r1[sn] * sy) >> 3;
+        int32_t i0 = (v0 - uvcMinFixed) * uvcScaleQ8;
+        int32_t dI = (((v1 - uvcMinFixed) * uvcScaleQ8) - i0) >> 3;
+        for (uint16_t sx = 0; sx < 8U; sx += 2U) {
+          int32_t k = (i0 + dI * sx) >> 8;
+          rowColors[outCol++] = rgb565Lut[k < 0 ? 0 : (k > 255 ? 255 : k)];
+        }
+      }
+      for (uint8_t repeatY = 0; repeatY < 2U; ++repeatY) {
+        for (uint16_t block = 0; block < 128U; ++block) {
+          GPIOB->ODR = rowColors[block];
+          for (uint8_t repeatX = 0; repeatX < 2U; ++repeatX) {
+            GPIOC->BRR = (1U << 15);
+            GPIOC->BSRR = (1U << 15);
+          }
+        }
+      }
+    }
+  }
+  GPIOA->BSRR = (1U << 3);
+}
+static void renderLiveCrosshairs(void) {
+  if (cfg.crosshairMode == 0U || cfg.crosshairMode == 2U) {
+    drawLiveCrosshair(4 + (31 - (uvcMaxIdx % 32)) * 8 + 4,
+                      24 + (uvcMaxIdx / 32) * 8 + 4, 0xF800);
+    drawLiveCrosshair(4 + (31 - (uvcMinIdx % 32)) * 8 + 4,
+                      24 + (uvcMinIdx / 32) * 8 + 4, 0xF81F);
+  }
+  if (cfg.crosshairMode == 0U || cfg.crosshairMode == 1U)
+    drawLiveCrosshair(4 + 128, 24 + 96, 0xFFFF);
+}
+static void renderLiveHud(void) {
+  if (cfg.hudMode == 2U) return;
+  drawTextFixed(4U, 2U, hudCtr, sizeof(hudCtr) - 1U, 0xFFFF, 0x0000);
+  drawTextFixed(4U, 12U, hudParam, sizeof(hudParam) - 1U, 0x07FF, 0x0000);
+  if (cfg.hudMode == 0U) {
+    drawTextFixed(120U, 2U, hudBat, sizeof(hudBat) - 1U, hudBatCol, 0x0000);
+    drawTextFixed(230U, 2U, hudImg, sizeof(hudImg) - 1U, 0x07E0, 0x0000);
+    drawTextFixed(290U, 24U, hudMax, 4U, 0xF800, 0x0000);
+    drawTextFixed(290U, 208U, hudMin, 4U, 0xF81F, 0x0000);
+    drawTextFixed(4U, 224U, hudBot, sizeof(hudBot) - 1U, 0xFFFF, 0x0000);
+  }
+}
+static void renderLiveLcd(void) {
+  renderLiveThermal2xBlocks();
+  renderLiveCrosshairs();
+  renderLiveHud();
 }
 static void blitLine(uint16_t y, const uint16_t *line) {
   GPIOA->BRR = (1U << 3);
@@ -1210,8 +1283,7 @@ void loop() {
 
   if (!mlxReady) { delay(50); return; }
 
-  bool forceDisplayRefresh = liveDisplayDirty;
-  bool frameUpdated = forceDisplayRefresh;
+  bool frameUpdated = liveDisplayDirty;
   if (!frozen) {
     uint8_t sp = 0;
     if (!mlxWaitAndReadSubpage(&sp)) return;
@@ -1226,34 +1298,7 @@ void loop() {
   if (!frameUpdated) { __WFI(); return; }
   liveDisplayDirty = false;
 
-  uint16_t line565[LCD_W];
   uint32_t lcdStartUs = micros();
-  if (forceDisplayRefresh) {
-    for (uint16_t yy = 0; yy < LCD_H; ++yy) {
-      renderUiScanline(yy, line565);
-      blitLine(yy, line565);
-    }
-  } else {
-    GPIOA->BRR = (1U << 3);
-    setWindow(4U, 24U, 259U, 215U);
-    GPIOA->BSRR = (1U << 2);
-    for (uint16_t yy = 24U; yy < 216U; ++yy) {
-      renderUiScanline(yy, line565);
-      for (uint16_t x = 4U; x < 260U; ++x) writeBus(line565[x]);
-    }
-    GPIOA->BSRR = (1U << 3);
-
-    if (cfg.hudMode != 2U) {
-      drawTextFixed(4U, 2U, hudCtr, sizeof(hudCtr) - 1U, 0xFFFF, 0x0000);
-      drawTextFixed(4U, 12U, hudParam, sizeof(hudParam) - 1U, 0x07FF, 0x0000);
-      if (cfg.hudMode == 0U) {
-        drawTextFixed(120U, 2U, hudBat, sizeof(hudBat) - 1U, hudBatCol, 0x0000);
-        drawTextFixed(230U, 2U, hudImg, sizeof(hudImg) - 1U, 0x07E0, 0x0000);
-        drawTextFixed(290U, 24U, hudMax, 4U, 0xF800, 0x0000);
-        drawTextFixed(290U, 208U, hudMin, 4U, 0xF81F, 0x0000);
-        drawTextFixed(4U, 224U, hudBot, sizeof(hudBot) - 1U, 0xFFFF, 0x0000);
-      }
-    }
-  }
+  renderLiveLcd();
   lcdRenderUs = micros() - lcdStartUs;
 }
