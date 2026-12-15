@@ -8,6 +8,8 @@ extern bool imageSlotIsUsed(uint16_t slot);
 extern void imageSlotMarkDeleted(uint16_t slot);
 extern void renderUiScanline(uint16_t y, uint16_t *line565);
 extern void renderUiScanline160(uint16_t y, uint16_t *line565);
+extern void uvcStreamFrameBegin(void);
+extern void uvcStreamFrameEnd(void);
 
 #define MSC_IMG_DATA_OFFSET  65536UL
 #define MSC_IMG_SLOT_SIZE    233472UL
@@ -205,6 +207,7 @@ static inline void uvcRgb565ToYuv(uint16_t c, uint8_t &Y, uint8_t &U, uint8_t &V
 }
 
 static uint16_t uvcBuildNextPacket(void) {
+  if (uvcBytePos == 0U) uvcStreamFrameBegin();
   uint32_t rem = uvcFrameBytes - uvcBytePos;
   uint32_t pay = (rem > UVC_PAYLOAD_MAX) ? UVC_PAYLOAD_MAX : rem;
   bool eof = (uvcBytePos + pay >= uvcFrameBytes);
@@ -236,7 +239,10 @@ static uint16_t uvcBuildNextPacket(void) {
   memcpy(&uvcPktBuf[2], &uvcYuy2Line[x * 2U], pay);
 
   uvcBytePos += pay;
-  if (eof) { uvcBytePos = 0; uvcCachedY = -1; uvcFid ^= 1U; }
+  if (eof) {
+    uvcBytePos = 0; uvcCachedY = -1; uvcFid ^= 1U;
+    uvcStreamFrameEnd();
+  }
   return (uint16_t)(2U + pay);
 }
 
@@ -392,6 +398,7 @@ static void mscHandleCbw(const uint8_t *cbw, uint32_t len) {
 extern "C" void HAL_PCD_ResetCallback(PCD_HandleTypeDef *p) {
   usbConfig = 0; botState = BOT_IDLE; ep0TxRem = 0; mscNeedSector = false;
   uvcStreaming = false; uvcCachedY = -1; uvcControlPending = false; uvcEndpointOpen = false;
+  uvcStreamFrameEnd();
   HAL_PCD_EP_Open(p, 0x00, 64, EP_TYPE_CTRL);
   HAL_PCD_EP_Open(p, 0x80, 64, EP_TYPE_CTRL);
 }
@@ -470,9 +477,11 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
             uvcEndpointOpen = false;
           }
           uvcStreaming = false; uvcCachedY = -1;
+          uvcStreamFrameEnd();
         }
       } else if (usbRunMode == USB_UVC) {
         uvcStreaming = false;
+        uvcStreamFrameEnd();
         if (uvcEndpointOpen) {
           HAL_PCD_EP_Close(p, 0x81);
           uvcEndpointOpen = false;
@@ -489,6 +498,7 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
           uvcStreaming = true;
         } else {
           uvcStreaming = false;
+          uvcStreamFrameEnd();
           if (uvcEndpointOpen) {
             HAL_PCD_EP_Close(p, 0x81);
             uvcEndpointOpen = false;
@@ -563,6 +573,7 @@ static bool usbStart(UsbRunMode mode) {
   usbRunMode = mode; usbConfig = 0; botState = BOT_IDLE;
   ep0TxRem = 0; mscNeedSector = false;
   uvcStreaming = false; uvcCachedY = -1; uvcControlPending = false; uvcEndpointOpen = false;
+  uvcStreamFrameEnd();
   usbBuildSerial();
 
   uint32_t sys = HAL_RCC_GetSysClockFreq();
@@ -621,6 +632,7 @@ static void usbStop(void) {
   usbPullup(false);
   usbRunMode = USB_OFF; usbConfig = 0; ep0TxRem = 0;
   mscNeedSector = false; uvcStreaming = false; uvcCachedY = -1; uvcControlPending = false; uvcEndpointOpen = false;
+  uvcStreamFrameEnd();
 }
 
 static void usbPoll(void) {
