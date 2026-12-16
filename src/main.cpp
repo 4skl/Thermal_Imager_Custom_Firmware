@@ -579,6 +579,10 @@ static bool mlxCalculateTo(const MlxCal *c, uint8_t subpage, float emissivity) {
       float invAlphaEff = c->invAlphaEff[idx];
       if (invAlphaEff == 0.0f) continue;
       float to4 = ((ir * radianceScale) - tgcScale) * invAlphaEff + ta_r;
+      if (!isfinite(to4)) {
+        mlxCalculateUs = micros() - calculateStartUs;
+        return false;
+      }
       toGridQ8[idx] = (to4 > 0.0f)
           ? fastFourthRootTempQ8(to4)
           : (int32_t)(MLX_TEMP_MIN * MLX_TEMP_Q8_SCALE);
