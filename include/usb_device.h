@@ -34,6 +34,8 @@ extern void renderUiScanline160(uint16_t y, uint16_t *line565);
 #define UVC_PKT_MAX      1282U // 2B header + up to 1280B payload
 #define UVC_PAYLOAD_MAX  1280U
 #define UVC_EP_MPS       64U
+#define UVC_PMA_BUF0     0x0A0U
+#define UVC_PMA_BUF1     0x0E0U
 #define UVC_HIGHRES_FPS  4UL
 #define UVC_LOWRES_FPS   16UL
 #define UVC_HIGHRES_INTERVAL 2500000UL
@@ -86,6 +88,10 @@ static bool     uvcLowRes = false;
 static uint16_t uvcW = 320U, uvcH = 240U;
 static uint32_t uvcFrameBytes = 320UL * 240UL * 2UL;
 static uint8_t  uvcPktBuf[UVC_PKT_MAX];
+static bool     uvcDbTransferActive = false;
+static uint16_t uvcDbTransferLength = 0;
+static uint16_t uvcDbBytesLoaded = 0;
+static uint16_t uvcDbBytesRemaining = 0;
 static uint16_t uvcLine565[UVC_MAX_W];
 static uint16_t uvcYuvCacheColor[64];
 static uint8_t  uvcYuvCacheY[64], uvcYuvCacheU[64], uvcYuvCacheV[64], uvcYuvCacheValid[64];
@@ -290,11 +296,81 @@ static uint16_t uvcBuildNextPacket(void) {
   return (uint16_t)(2U + pay);
 }
 
+static void uvcDbLoadNext(PCD_HandleTypeDef *p, bool buffer0) {
+  if (uvcDbBytesLoaded >= uvcDbTransferLength) return;
+
+  uint16_t len = (uint16_t)(uvcDbTransferLength - uvcDbBytesLoaded);
+  if (len > UVC_EP_MPS) len = UVC_EP_MPS;
+  uint16_t pmaAddr = buffer0 ? p->IN_ep[1].pmaaddr0 : p->IN_ep[1].pmaaddr1;
+  if (buffer0) PCD_SET_EP_DBUF0_CNT(p->Instance, 1, 1, len);
+  else         PCD_SET_EP_DBUF1_CNT(p->Instance, 1, 1, len);
+  USB_WritePMA(p->Instance, &uvcPktBuf[uvcDbBytesLoaded], pmaAddr, len);
+  uvcDbBytesLoaded += len;
+}
+
+static void uvcDbStartTransfer(PCD_HandleTypeDef *p, uint16_t len) {
+  uvcDbTransferLength = len;
+  uvcDbBytesLoaded = 0;
+  uvcDbBytesRemaining = len;
+  uvcDbTransferActive = true;
+
+  uint16_t ep = PCD_GET_ENDPOINT(p->Instance, 1);
+  if (ep & USB_EP_DTOG_TX) {
+    uvcDbLoadNext(p, false);
+    uvcDbLoadNext(p, true);
+  } else {
+    uvcDbLoadNext(p, true);
+    uvcDbLoadNext(p, false);
+  }
+  PCD_SET_EP_TX_STATUS(p->Instance, 1, USB_EP_TX_VALID);
+}
+
+static void uvcPrepareDoubleBuffer(PCD_HandleTypeDef *p) {
+  if ((PCD_GET_ENDPOINT(p->Instance, 1) & USB_EP_DTOG_RX) == 0U) {
+    PCD_RX_DTOG(p->Instance, 1);
+  }
+}
+
+static void uvcServiceDoubleBufferedIn(PCD_HandleTypeDef *p) {
+  uint16_t ep = PCD_GET_ENDPOINT(p->Instance, 1);
+  if ((ep & USB_EP_CTR_TX) == 0U) return;
+
+  PCD_CLEAR_TX_EP_CTR(p->Instance, 1);
+  if (!uvcDbTransferActive) {
+    PCD_SET_EP_DBUF0_CNT(p->Instance, 1, 1, 0);
+    PCD_SET_EP_DBUF1_CNT(p->Instance, 1, 1, 0);
+    PCD_SET_EP_TX_STATUS(p->Instance, 1, USB_EP_TX_NAK);
+    return;
+  }
+
+  uint16_t sent = (ep & USB_EP_DTOG_TX)
+      ? PCD_GET_EP_DBUF0_CNT(p->Instance, 1)
+      : PCD_GET_EP_DBUF1_CNT(p->Instance, 1);
+  if (sent >= uvcDbBytesRemaining) uvcDbBytesRemaining = 0;
+  else uvcDbBytesRemaining -= sent;
+
+  PCD_RX_DTOG(p->Instance, 1);
+  if (uvcDbBytesRemaining == 0U) {
+    PCD_SET_EP_DBUF0_CNT(p->Instance, 1, 1, 0);
+    PCD_SET_EP_DBUF1_CNT(p->Instance, 1, 1, 0);
+    uvcDbTransferActive = false;
+    PCD_SET_EP_TX_STATUS(p->Instance, 1, USB_EP_TX_NAK);
+    HAL_PCD_DataInStageCallback(p, 1);
+    return;
+  }
+
+  if (uvcDbBytesLoaded < uvcDbTransferLength) {
+    bool buffer0 = (PCD_GET_ENDPOINT(p->Instance, 1) & USB_EP_DTOG_TX) != 0U;
+    uvcDbLoadNext(p, buffer0);
+  }
+  PCD_SET_EP_TX_STATUS(p->Instance, 1, USB_EP_TX_VALID);
+}
+
 static void uvcSendNextInIsr(PCD_HandleTypeDef *p) {
   if (!uvcStreaming) return;
   uvcTxCount++;
   uint16_t len = uvcBuildNextPacket();
-  HAL_PCD_EP_Transmit(p, 0x81, uvcPktBuf, len);
+  uvcDbStartTransfer(p, len);
 }
 
 static void uvcScheduleNextFrame(void) {
@@ -460,6 +536,7 @@ extern "C" void HAL_PCD_ResetCallback(PCD_HandleTypeDef *p) {
   usbConfig = 0; botState = BOT_IDLE; ep0TxRem = 0; mscNeedSector = false;
   uvcStreaming = false; uvcTxCount = 0; uvcAltSet = 0; usbSetupLogIdx = 0;
   uvcFrameWaiting = false; uvcStartPending = false; uvcSofCount = 0;
+  uvcDbTransferActive = false; uvcDbTransferLength = 0; uvcDbBytesLoaded = 0; uvcDbBytesRemaining = 0;
   uvcCachedY = -1; uvcControlPending = false; uvcEndpointOpen = false; uvcVcError = 0;
   memcpy(uvcProbe, uvcProbeDef, sizeof(uvcProbe)); memcpy(uvcCommit, uvcProbeDef, sizeof(uvcCommit));
   HAL_PCD_EP_Open(p, 0x00, 64, EP_TYPE_CTRL);
@@ -537,12 +614,14 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
       } else if ((bmReq & 0x1F) == 2 && wVal == 0 && usbRunMode == USB_UVC &&
                  (uint8_t)wIdx == 0x81) {
         uvcStreaming = false; uvcStartPending = false; uvcFrameWaiting = false;
+        uvcDbTransferActive = false;
         uvcBytePos = 0; uvcFid = 0; uvcCachedY = -1;
         if (uvcEndpointOpen) {
           HAL_PCD_EP_Close(p, 0x81);
           uvcEndpointOpen = false;
         }
         uvcEndpointOpen = HAL_PCD_EP_Open(p, 0x81, UVC_EP_MPS, EP_TYPE_BULK) == HAL_OK;
+        if (uvcEndpointOpen) uvcPrepareDoubleBuffer(p);
         HAL_PCD_EP_ClrStall(p, 0x81);
       }
       ep0Ack(); break;
@@ -578,10 +657,13 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
           }
           uvcStreaming = false; uvcAltSet = 0; uvcCachedY = -1;
           uvcFrameWaiting = false; uvcStartPending = false;
+          uvcDbTransferActive = false;
           uvcEndpointOpen = HAL_PCD_EP_Open(p, 0x81, UVC_EP_MPS, EP_TYPE_BULK) == HAL_OK;
+          if (uvcEndpointOpen) uvcPrepareDoubleBuffer(p);
         }
       } else if (usbRunMode == USB_UVC) {
         uvcStreaming = false; uvcAltSet = 0; uvcFrameWaiting = false; uvcStartPending = false;
+        uvcDbTransferActive = false;
         if (uvcEndpointOpen) {
           HAL_PCD_EP_Close(p, 0x81);
           uvcEndpointOpen = false;
@@ -682,7 +764,17 @@ extern "C" void HAL_PCD_DataOutStageCallback(PCD_HandleTypeDef *p, uint8_t epnum
   }
 }
 
-extern "C" void USB_LP_CAN1_RX0_IRQHandler(void) { HAL_PCD_IRQHandler(&hpcd); }
+extern "C" void USB_LP_CAN1_RX0_IRQHandler(void) {
+  // Keep the GD32 UVC packet sequence out of the STM32 HAL double-buffer ISR.
+  if ((USB->ISTR & USB_ISTR_RESET) == 0U && usbRunMode == USB_UVC && uvcEndpointOpen) {
+    uvcServiceDoubleBufferedIn(&hpcd);
+    const uint16_t halEvents = USB_ISTR_CTR | USB_ISTR_PMAOVR | USB_ISTR_ERR |
+                               USB_ISTR_WKUP | USB_ISTR_SUSP | USB_ISTR_RESET |
+                               USB_ISTR_SOF | USB_ISTR_ESOF;
+    if ((USB->ISTR & halEvents) == 0U) return;
+  }
+  HAL_PCD_IRQHandler(&hpcd);
+}
 
 static bool usbStart(UsbRunMode mode) {
   if (usbRunMode != USB_OFF) return true;
@@ -690,6 +782,7 @@ static bool usbStart(UsbRunMode mode) {
   ep0TxRem = 0; mscNeedSector = false;
   uvcStreaming = false; uvcTxCount = 0; uvcAltSet = 0; usbSetupLogIdx = 0;
   uvcFrameWaiting = false; uvcStartPending = false; uvcSofCount = 0;
+  uvcDbTransferActive = false; uvcDbTransferLength = 0; uvcDbBytesLoaded = 0; uvcDbBytesRemaining = 0;
   uvcCachedY = -1; uvcControlPending = false; uvcEndpointOpen = false;
   usbBuildSerial();
 
@@ -714,7 +807,8 @@ static bool usbStart(UsbRunMode mode) {
   if (mode == USB_UVC) {
     HAL_PCDEx_PMAConfig(&hpcd, 0x00, PCD_SNG_BUF, 0x020);
     HAL_PCDEx_PMAConfig(&hpcd, 0x80, PCD_SNG_BUF, 0x060);
-    HAL_PCDEx_PMAConfig(&hpcd, 0x81, PCD_SNG_BUF, 0x0A0UL);
+    HAL_PCDEx_PMAConfig(&hpcd, 0x81, PCD_DBL_BUF,
+                        ((uint32_t)UVC_PMA_BUF1 << 16) | UVC_PMA_BUF0);
   } else {
     HAL_PCDEx_PMAConfig(&hpcd, 0x00, PCD_SNG_BUF, 0x040);
     HAL_PCDEx_PMAConfig(&hpcd, 0x80, PCD_SNG_BUF, 0x080);
@@ -738,6 +832,7 @@ static void usbStop(void) {
   usbRunMode = USB_OFF; usbConfig = 0; ep0TxRem = 0;
   mscNeedSector = false; uvcStreaming = false; uvcTxCount = 0; uvcAltSet = 0;
   uvcFrameWaiting = false; uvcStartPending = false;
+  uvcDbTransferActive = false;
   uvcCachedY = -1; uvcControlPending = false; uvcEndpointOpen = false;
 }
 

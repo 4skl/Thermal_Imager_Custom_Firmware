@@ -78,7 +78,7 @@ struct MlxCal {
   float cpAlpha[2], cpOffset[2], cpKv, cpKta;
   float kv[4], invKtaScale;
   uint8_t resolutionEE;
-  float alpha[768];
+  float invAlphaEff[768];
   int16_t offset[768];
   int16_t kta[768];
   uint8_t badPix[96];
@@ -112,7 +112,7 @@ static bool liveDisplayDirty = true;
 static uint8_t subpageMask = 0;
 static uint8_t mlxActiveRefreshRate = 3U;
 static uint32_t lastThermalImageMs = 0, thermalImagePeriodMs = 0;
-static volatile uint32_t mlxSubpageReadUs = 0, mlxCalculateUs = 0;
+static volatile uint32_t mlxReadyWaitUs = 0, mlxSubpageReadUs = 0, mlxCalculateUs = 0;
 static volatile uint32_t thermalCommitUs = 0, lcdRenderUs = 0;
 static int32_t lockedMinFixed = 20 * 16, lockedMaxFixed = 40 * 16;
 
@@ -462,7 +462,13 @@ static bool mlxExtractCal(const uint16_t *ee, MlxCal *c) {
       int16_t accCol = signExtend((ee[40 + (col / 4)] >> ((col % 4) * 4)) & 0xFU, 4);
       c->offset[idx] = (int16_t)(occRef + occRow * occRowMul + occCol * occColMul + signExtend((pixEe & 0xFC00U) >> 10, 6) * occRemMul);
       float aVal = (alphaRef + accRow * accRowMul + accCol * accColMul + signExtend((pixEe & 0x03F0U) >> 4, 6) * accRemMul) / alphaScaleDiv;
-      c->alpha[idx] = (isfinite(aVal) && aVal > 1e-12f) ? aVal : 1e-7f;
+      // Checkerboard layout assigns each pixel to one fixed subpage.
+      uint8_t pixelSubpage = (uint8_t)((row ^ col) & 1);
+      float alphaEff = aVal - c->tGC * c->cpAlpha[pixelSubpage];
+      c->invAlphaEff[idx] = (isfinite(aVal) && aVal > 1e-12f &&
+                             isfinite(alphaEff) && alphaEff > 1e-12f)
+                                ? 1.0f / alphaEff
+                                : 0.0f;
       c->kta[idx] = (int16_t)(ktaRC[((col & 1) << 1) | (row & 1)] + signExtend((pixEe & 0x000EU) >> 1, 3) * ktaRemShift);
     }
   }
@@ -470,6 +476,7 @@ static bool mlxExtractCal(const uint16_t *ee, MlxCal *c) {
 }
 
 static bool mlxWaitAndReadSubpage(uint8_t *outSubpage) {
+  const uint32_t waitStartUs = micros();
   const uint32_t startMs = millis();
   const uint32_t subpagePeriodMs = mlxSubpagePeriodMs();
   uint32_t statusPollMs = subpagePeriodMs / 8U;
@@ -492,6 +499,7 @@ static bool mlxWaitAndReadSubpage(uint8_t *outSubpage) {
       uint16_t status = 0;
       if (mlxReadWords(MLX_STATUS_REG, 1, &status) == 0 && status != 0xFFFFU &&
           (status & MLX_STATUS_DATA_READY)) {
+        mlxReadyWaitUs = micros() - waitStartUs;
         *outSubpage = (uint8_t)(status & MLX_STATUS_SUBPAGE);
         uint32_t readStartUs = micros();
         bool readOk = mlxWriteWord(MLX_STATUS_REG, (uint16_t)(status & ~MLX_STATUS_DATA_READY)) == 0 &&
@@ -525,11 +533,16 @@ static bool mlxCalculateTo(const MlxCal *c, uint8_t subpage, float emissivity) {
   }
   float kGain = c->gainEE / gainRam;
   float cpOs = (float)s16(auxData[subpage == 0U ? 8U : 40U]) * kGain - c->cpOffset[subpage] * (1.0f + c->cpKta * dTa) * (1.0f + c->cpKv * dV);
-  float tgcCpOs = c->tGC * cpOs, tgcCpAlpha = c->tGC * c->cpAlpha[subpage], invEmiss = 1.0f / emissivity;
+  float tgcCpOs = c->tGC * cpOs, invEmiss = 1.0f / emissivity;
   float taK = ta + 273.15f, trK = (ta - 8.0f) + 273.15f;
   float taK4 = (taK * taK) * (taK * taK), trK4 = (trK * trK) * (trK * trK);
   float ta_r = trK4 - (trK4 - taK4) * invEmiss;
   float alphaMul = (1.0f + c->ksTa * dTa) * (1.0f - c->ksTo[1] * 273.15f);
+  if (!(alphaMul > 1e-12f)) {
+    mlxCalculateUs = micros() - calculateStartUs;
+    return false;
+  }
+  float invAlphaMul = 1.0f / alphaMul;
   float ktaMul = c->invKtaScale * dTa;
   float kvF[4] = {1.0f + c->kv[0]*dV, 1.0f + c->kv[1]*dV, 1.0f + c->kv[2]*dV, 1.0f + c->kv[3]*dV};
 
@@ -539,9 +552,9 @@ static bool mlxCalculateTo(const MlxCal *c, uint8_t subpage, float emissivity) {
       int idx = rb + col;
       float ir = (float)s16(rawFrame[idx]) * kGain - (float)c->offset[idx] * (1.0f + (float)c->kta[idx] * ktaMul) * kvF[((col & 1) << 1) | rBit];
       ir = ir * invEmiss - tgcCpOs;
-      float denom = (c->alpha[idx] - tgcCpAlpha) * alphaMul;
-      if (denom <= 1e-12f) continue;
-      float to4 = fastFloatDiv(ir, denom) + ta_r;
+      float invAlphaEff = c->invAlphaEff[idx];
+      if (invAlphaEff == 0.0f) continue;
+      float to4 = (ir * invAlphaEff) * invAlphaMul + ta_r;
       float t = (to4 > 0.0f) ? (fastSqrtf(fastSqrtf(to4)) - 273.15f) : MLX_TEMP_MIN;
       float clamped = (t < MLX_TEMP_MIN) ? MLX_TEMP_MIN : ((t > MLX_TEMP_MAX) ? MLX_TEMP_MAX : t);
       toGridQ8[idx] = (int32_t)(clamped * MLX_TEMP_Q8_SCALE);

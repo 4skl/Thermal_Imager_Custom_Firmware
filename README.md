@@ -18,7 +18,8 @@ The firmware drives a 320x240 LCD, reads an MLX90640 thermal sensor, stores capt
 - MLX90640 on a software I2C bus (bit-banged, address 0x33).
 - Calibration (832 words) read from the sensor EEPROM; two 768-word subpages are consumed to build each 768-pixel thermal image. The full-image rate is half the sensor subpage refresh rate.
 - The settings menu selects the nominal full-image rate; the live HUD reports the measured rate of completed thermal images.
-- Live mode caps the 32 Hz target at a 16 Hz sensor full-image setting to avoid subpage aliasing on the MCU; UVC mode still configures the sensor for its selected stream rate.
+- In UVC mode the HUD's `FPS:` value is the measured rate of completed thermal images; it can be below the USB stream rate while frames repeat the latest sensor image.
+- Live mode caps the 32 Hz target at a 16 Hz sensor full-image setting to avoid subpage aliasing on the MCU; UVC configures the sensor for twice the selected stream rate so both subpages can produce each full thermal image.
 - Min/max tracking, center-pixel readout, emissivity setting (50..100 %), optional denoise (3x3 box filter + temporal smoothing), Celsius/Fahrenheit toggle, auto/locked temperature scale.
 - The committed temperature grid uses Q8 fixed-point values (1/256 deg C) for bad-pixel repair, smoothing, and extrema tracking, reducing per-frame float work while retaining sub-centidegree precision.
 - Crosshair MIN/MAX positions are derived from the fixed-point grid (tFixed) extrema, matching the rendered values.
@@ -99,7 +100,7 @@ The firmware drives a 320x240 LCD, reads an MLX90640 thermal sensor, stores capt
 - Frame interval: 2,500,000 (4 fps for 320x240); 625,000 (16 fps for 160x120), in 100 ns units.
 - The sensor refresh is temporarily set to twice the selected stream frame rate (two sensor subpages per full image), then restored to its configured rate when UVC stops.
 - UVC uses the same MLX calculation and frame commit as live mode. The 320x240 raster matches the live interpolation; 160x120 uses a lighter two-sample interpolation for throughput.
-- Bulk endpoint on streaming alternate setting 0: 64-byte USB packets carry UVC payload transfers of up to 1282 bytes (2-byte header + 1280 image bytes) from an SRAM buffer. Frame starts are paced from USB SOF timing.
+- Bulk endpoint on streaming alternate setting 0: 64-byte USB packets carry UVC payload transfers of up to 1282 bytes (2-byte header + 1280 image bytes) from an SRAM buffer. UVC endpoint 1 uses two PMA buffers serviced by a GD32-specific packet refill path; frame starts are paced from USB SOF timing.
 - The uncompressed YUY2 stream includes a color-matching descriptor for its BT.601 YUV matrix.
 - Emitted frames are the LCD-rendered images (including HUD overlays), produced by the scanline render functions; UVC Flip mirrors the frame.
 
