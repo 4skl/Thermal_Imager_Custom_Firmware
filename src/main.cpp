@@ -233,38 +233,40 @@ static BtnEvent takeButtonEventThrottled(void) {
 }
 
 // ---------- Fast Math & Font ----------
-static inline float fastFloatDiv(float numerator, float denominator) {
-  union FloatBits { float f; uint32_t u; } n = {numerator}, d = {denominator}, result;
-  uint32_t absN = n.u & 0x7FFFFFFFU, absD = d.u & 0x7FFFFFFFU;
-  uint32_t expN = (absN >> 23) & 0xFFU, expD = (absD >> 23) & 0xFFU;
-  if (absN == 0U || absD == 0U || expN == 0U || expN == 0xFFU ||
-      expD == 0U || expD == 0xFFU) return numerator / denominator;
+static const uint16_t fourthRootMantissaQ15[65] = {
+  32768, 32895, 33021, 33145, 33268, 33390, 33510, 33629, 33747,
+  33864, 33979, 34093, 34206, 34318, 34429, 34539, 34648, 34756,
+  34862, 34968, 35073, 35177, 35280, 35382, 35483, 35584, 35683,
+  35782, 35880, 35977, 36073, 36169, 36264, 36358, 36451, 36544,
+  36636, 36727, 36818, 36907, 36997, 37085, 37173, 37261, 37347,
+  37434, 37519, 37604, 37689, 37772, 37856, 37938, 38021, 38102,
+  38183, 38264, 38344, 38424, 38503, 38582, 38660, 38738, 38815,
+  38892, 38968
+};
+static const uint16_t fourthRootPow2Q15[4] = {
+  32768, 38968, 46341, 55109
+};
 
-  uint32_t mantN = (absN & 0x7FFFFFU) | 0x800000U;
-  uint32_t mantD = (absD & 0x7FFFFFU) | 0x800000U;
-  int32_t exponent = (int32_t)expN - (int32_t)expD;
-  if (mantN < mantD) { mantN <<= 1; --exponent; }
-  if (exponent < -126 || exponent > 127) return numerator / denominator;
+static inline float fastFourthRoot(float x) {
+  union FloatBits { float f; uint32_t u; } value = {x}, scale;
+  uint32_t exponentBits = (value.u >> 23) & 0xFFU;
+  if (exponentBits == 0U) return 0.0f;
+  if (exponentBits == 0xFFU) return x;
 
-  uint32_t remainder = mantN - mantD, quotient = 0U;
-  for (uint8_t i = 0; i < 3U; ++i) {
-    uint32_t scaledRemainder = remainder << 8;
-    uint32_t digit = scaledRemainder / mantD;
-    remainder = scaledRemainder - digit * mantD;
-    quotient = (quotient << 8) | digit;
-  }
+  int32_t exponent = (int32_t)exponentBits - 127;
+  int32_t power = exponent / 4;
+  int32_t remainder = exponent % 4;
+  if (remainder < 0) { remainder += 4; --power; }
 
-  result.u = ((n.u ^ d.u) & 0x80000000U) |
-             ((uint32_t)(exponent + 127) << 23) |
-             (quotient >> 1);
-  return result.f;
-}
-
-static inline float fastSqrtf(float x) {
-  if (x <= 0.0f) return 0.0f;
-  union { float f; uint32_t i; } u = { x };
-  u.i = 0x1FBD1DF5U + (u.i >> 1);
-  return 0.5f * (u.f + fastFloatDiv(x, u.f));
+  uint32_t fraction = value.u & 0x7FFFFFU;
+  uint32_t index = fraction >> 17;
+  uint32_t position = fraction & 0x1FFFFU;
+  uint32_t delta = fourthRootMantissaQ15[index + 1U] - fourthRootMantissaQ15[index];
+  uint32_t rootQ15 = fourthRootMantissaQ15[index] + ((delta * position + 65536U) >> 17);
+  uint32_t rootQ16 = (rootQ15 * fourthRootPow2Q15[remainder] + 8192U) >> 14;
+  if (rootQ16 >= 131072U) { rootQ16 >>= 1; ++power; }
+  scale.u = ((uint32_t)(power + 127) << 23) | ((rootQ16 - 65536U) << 7);
+  return scale.f;
 }
 
 static const uint8_t font5x7[][5] = {
@@ -555,7 +557,7 @@ static bool mlxCalculateTo(const MlxCal *c, uint8_t subpage, float emissivity) {
       float invAlphaEff = c->invAlphaEff[idx];
       if (invAlphaEff == 0.0f) continue;
       float to4 = (ir * invAlphaEff) * invAlphaMul + ta_r;
-      float t = (to4 > 0.0f) ? (fastSqrtf(fastSqrtf(to4)) - 273.15f) : MLX_TEMP_MIN;
+      float t = (to4 > 0.0f) ? (fastFourthRoot(to4) - 273.15f) : MLX_TEMP_MIN;
       float clamped = (t < MLX_TEMP_MIN) ? MLX_TEMP_MIN : ((t > MLX_TEMP_MAX) ? MLX_TEMP_MAX : t);
       toGridQ8[idx] = (int32_t)(clamped * MLX_TEMP_Q8_SCALE);
     }
@@ -603,12 +605,11 @@ static void commitThermalFrame(void) {
         tQ8 = (4 * tQ8 + tL + tR + tU + tD) / 8;
       }
       int16_t tf = (int16_t)(tQ8 / (MLX_TEMP_Q8_SCALE / 16));
-      if (tf < minTf) { minTf = tf; minQ8 = tQ8; }
-      else if (tf == minTf && tQ8 < minQ8) { minQ8 = tQ8; }
-      if (tf > maxTf) { maxTf = tf; maxQ8 = tQ8; }
-      else if (tf == maxTf && tQ8 > maxQ8) { maxQ8 = tQ8; }
       int16_t fixed = cfg.denoise ? (int16_t)((tFixed[idx] + tf) >> 1) : tf;
       tFixed[idx] = fixed;
+      int32_t fixedQ8 = (int32_t)fixed * (MLX_TEMP_Q8_SCALE / 16);
+      if (fixed < minTf) { minTf = fixed; minQ8 = fixedQ8; }
+      if (fixed > maxTf) { maxTf = fixed; maxQ8 = fixedQ8; }
       if (findExtrema) {
         if (fixed < tFixed[minFIdx]) minFIdx = idx;
         if (fixed > tFixed[maxFIdx]) maxFIdx = idx;
