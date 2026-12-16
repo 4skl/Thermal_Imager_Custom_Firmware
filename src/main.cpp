@@ -49,6 +49,7 @@
 #define MLX_STATUS_SUBPAGE    (1U << 0)
 #define MLX_TEMP_MIN          -40.0f
 #define MLX_TEMP_MAX          300.0f
+#define MLX_TEMP_Q8_SCALE     256
 
 struct Settings {
   uint32_t magic;
@@ -90,7 +91,7 @@ static MlxCal mlxCal;
 static uint16_t ramBuf[MLX_RAM_TOTAL_WORDS];
 static uint16_t *rawFrame = ramBuf;
 static uint16_t *auxData  = ramBuf + MLX_FRAME_WORDS;
-static float toGrid[768];
+static int32_t toGridQ8[768];
 static int16_t  tFixed[768];
 static uint16_t rgb565Lut[256];
 
@@ -105,6 +106,7 @@ static char hudCtr[16], hudParam[40], hudBat[16], hudImg[16], hudMax[10], hudMin
 static uint16_t hudBatCol = 0x07E0;
 
 static uint16_t i2cHighCycles = 80U, i2cLowCycles = 40U;
+static constexpr uint16_t I2C_RUNTIME_DELAY_CYCLES = 14U;
 static bool mlxReady = false, frozen = false;
 static bool liveDisplayDirty = true;
 static uint8_t subpageMask = 0;
@@ -231,11 +233,38 @@ static BtnEvent takeButtonEventThrottled(void) {
 }
 
 // ---------- Fast Math & Font ----------
+static inline float fastFloatDiv(float numerator, float denominator) {
+  union FloatBits { float f; uint32_t u; } n = {numerator}, d = {denominator}, result;
+  uint32_t absN = n.u & 0x7FFFFFFFU, absD = d.u & 0x7FFFFFFFU;
+  uint32_t expN = (absN >> 23) & 0xFFU, expD = (absD >> 23) & 0xFFU;
+  if (absN == 0U || absD == 0U || expN == 0U || expN == 0xFFU ||
+      expD == 0U || expD == 0xFFU) return numerator / denominator;
+
+  uint32_t mantN = (absN & 0x7FFFFFU) | 0x800000U;
+  uint32_t mantD = (absD & 0x7FFFFFU) | 0x800000U;
+  int32_t exponent = (int32_t)expN - (int32_t)expD;
+  if (mantN < mantD) { mantN <<= 1; --exponent; }
+  if (exponent < -126 || exponent > 127) return numerator / denominator;
+
+  uint32_t remainder = mantN - mantD, quotient = 0U;
+  for (uint8_t i = 0; i < 3U; ++i) {
+    uint32_t scaledRemainder = remainder << 8;
+    uint32_t digit = scaledRemainder / mantD;
+    remainder = scaledRemainder - digit * mantD;
+    quotient = (quotient << 8) | digit;
+  }
+
+  result.u = ((n.u ^ d.u) & 0x80000000U) |
+             ((uint32_t)(exponent + 127) << 23) |
+             (quotient >> 1);
+  return result.f;
+}
+
 static inline float fastSqrtf(float x) {
   if (x <= 0.0f) return 0.0f;
   union { float f; uint32_t i; } u = { x };
   u.i = 0x1FBD1DF5U + (u.i >> 1);
-  return 0.5f * (u.f + x / u.f);
+  return 0.5f * (u.f + fastFloatDiv(x, u.f));
 }
 
 static const uint8_t font5x7[][5] = {
@@ -267,13 +296,27 @@ static const uint8_t font5x7[][5] = {
 static inline int fontIndex(char ch) { return (ch >= 0x20 && ch <= 0x7E) ? (ch - 0x20) : 0; }
 
 // ---------- Soft I2C (PA15=SDA, PA9=SCL) ----------
-static inline void i2cDelayH(void) { for (uint16_t i = 0; i < i2cHighCycles; ++i) __NOP(); }
-static inline void i2cDelayL(void) { for (uint16_t i = 0; i < i2cLowCycles;  ++i) __NOP(); }
+static inline __attribute__((always_inline)) void i2cDelayH(void) {
+  if (i2cHighCycles == I2C_RUNTIME_DELAY_CYCLES) {
+    __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); __NOP();
+    __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); __NOP();
+    return;
+  }
+  for (uint16_t i = 0; i < i2cHighCycles; ++i) __NOP();
+}
+static inline __attribute__((always_inline)) void i2cDelayL(void) {
+  if (i2cLowCycles == I2C_RUNTIME_DELAY_CYCLES) {
+    __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); __NOP();
+    __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); __NOP();
+    return;
+  }
+  for (uint16_t i = 0; i < i2cLowCycles; ++i) __NOP();
+}
 static inline void sdaHigh(void) { SDA_PORT->BSRR = (1U << SDA_PIN); }
 static inline void sdaLow(void)  { SDA_PORT->BRR  = (1U << SDA_PIN); }
 static inline void sclHigh(void) { SCL_PORT->BSRR = (1U << SCL_PIN); }
 static inline void sclLow(void)  { SCL_PORT->BRR  = (1U << SCL_PIN); }
-static inline uint8_t sdaRead(void) { return (SDA_PORT->IDR & (1U << SDA_PIN)) ? 1U : 0U; }
+static inline __attribute__((always_inline)) uint8_t sdaRead(void) { return (SDA_PORT->IDR & (1U << SDA_PIN)) ? 1U : 0U; }
 
 static void i2cInitBus(void) {
   GPIOA->CRH = (GPIOA->CRH & ~((0xFU << 28) | (0xFU << 4))) | (0x7U << 28) | (0x7U << 4);
@@ -282,7 +325,7 @@ static void i2cInitBus(void) {
 static inline void i2cStart(void) { sdaHigh(); i2cDelayH(); sclHigh(); i2cDelayH(); sdaLow(); i2cDelayL(); sclLow(); i2cDelayL(); }
 static inline void i2cStop(void)  { sdaLow(); i2cDelayL(); sclHigh(); i2cDelayH(); sdaHigh(); i2cDelayH(); }
 static inline void i2cWriteBit(uint8_t b) { if (b) { sdaHigh(); i2cDelayH(); } else { sdaLow(); i2cDelayL(); } sclHigh(); i2cDelayH(); sclLow(); i2cDelayL(); }
-static inline uint8_t i2cReadBit(void) { sdaHigh(); i2cDelayL(); sclHigh(); i2cDelayH(); uint8_t v = sdaRead(); sclLow(); i2cDelayL(); return v; }
+static inline __attribute__((always_inline)) uint8_t i2cReadBit(void) { sdaHigh(); i2cDelayL(); sclHigh(); i2cDelayH(); uint8_t v = sdaRead(); sclLow(); i2cDelayL(); return v; }
 static int i2cWriteByte(uint8_t b) { for (uint8_t i = 0; i < 8; ++i) i2cWriteBit((b >> (7 - i)) & 1U); return (i2cReadBit() == 0U) ? 0 : -1; }
 static uint8_t i2cReadByte(uint8_t ack) {
   uint8_t v = 0;
@@ -498,9 +541,10 @@ static bool mlxCalculateTo(const MlxCal *c, uint8_t subpage, float emissivity) {
       ir = ir * invEmiss - tgcCpOs;
       float denom = (c->alpha[idx] - tgcCpAlpha) * alphaMul;
       if (denom <= 1e-12f) continue;
-      float to4 = ir / denom + ta_r;
+      float to4 = fastFloatDiv(ir, denom) + ta_r;
       float t = (to4 > 0.0f) ? (fastSqrtf(fastSqrtf(to4)) - 273.15f) : MLX_TEMP_MIN;
-      toGrid[idx] = (t < MLX_TEMP_MIN) ? MLX_TEMP_MIN : ((t > MLX_TEMP_MAX) ? MLX_TEMP_MAX : t);
+      float clamped = (t < MLX_TEMP_MIN) ? MLX_TEMP_MIN : ((t > MLX_TEMP_MAX) ? MLX_TEMP_MAX : t);
+      toGridQ8[idx] = (int32_t)(clamped * MLX_TEMP_Q8_SCALE);
     }
   }
   mlxCalculateUs = micros() - calculateStartUs;
@@ -517,58 +561,64 @@ static void commitThermalFrame(void) {
     for (int c = 0; c < 32; ++c) {
       int idx = r * 32 + c;
       if (mlxCal.badPix[idx >> 3] & (1U << (idx & 7))) {
-        float sum = 0.0f; int cnt = 0;
-        if (r > 0)  { sum += toGrid[idx - 32]; cnt++; }
-        if (r < 23) { sum += toGrid[idx + 32]; cnt++; }
-        if (c > 0)  { sum += toGrid[idx - 1];  cnt++; }
-        if (c < 31) { sum += toGrid[idx + 1];  cnt++; }
-        if (cnt > 0) toGrid[idx] = sum / (float)cnt;
+        int32_t sum = 0;
+        int count = 0;
+        if (r > 0)  { sum += toGridQ8[idx - 32]; count++; }
+        if (r < 23) { sum += toGridQ8[idx + 32]; count++; }
+        if (c > 0)  { sum += toGridQ8[idx - 1];  count++; }
+        if (c < 31) { sum += toGridQ8[idx + 1];  count++; }
+        if (count > 0) toGridQ8[idx] = sum / count;
       }
     }
   }
 
   // 2. Optional de-checkerboard 5-tap spatial + temporal smoothing
-  float minT = MLX_TEMP_MAX, maxT = MLX_TEMP_MIN;
+  int16_t minTf = 32767, maxTf = -32768;
+  int32_t minQ8 = MLX_TEMP_MAX * MLX_TEMP_Q8_SCALE;
+  int32_t maxQ8 = MLX_TEMP_MIN * MLX_TEMP_Q8_SCALE;
+  bool findExtrema = cfg.crosshairMode == 0U || cfg.crosshairMode == 2U;
+  int minFIdx = 0, maxFIdx = 0;
   for (int r = 0; r < 24; ++r) {
     for (int c = 0; c < 32; ++c) {
       int idx = r * 32 + c;
-      float t = toGrid[idx];
+      int32_t tQ8 = toGridQ8[idx];
       if (cfg.denoise) {
-        float tL = (c > 0)  ? toGrid[idx - 1]  : t;
-        float tR = (c < 31) ? toGrid[idx + 1]  : t;
-        float tU = (r > 0)  ? toGrid[idx - 32] : t;
-        float tD = (r < 23) ? toGrid[idx + 32] : t;
-        t = (4.0f * t + tL + tR + tU + tD) * 0.125f;
+        int32_t tL = (c > 0)  ? toGridQ8[idx - 1]  : tQ8;
+        int32_t tR = (c < 31) ? toGridQ8[idx + 1]  : tQ8;
+        int32_t tU = (r > 0)  ? toGridQ8[idx - 32] : tQ8;
+        int32_t tD = (r < 23) ? toGridQ8[idx + 32] : tQ8;
+        tQ8 = (4 * tQ8 + tL + tR + tU + tD) / 8;
       }
-      if (t < minT) { minT = t; }
-      if (t > maxT) { maxT = t; }
-      int16_t tf = (int16_t)(t * 16.0f);
-      tFixed[idx] = cfg.denoise ? (int16_t)((tFixed[idx] + tf) >> 1) : tf;
+      int16_t tf = (int16_t)(tQ8 / (MLX_TEMP_Q8_SCALE / 16));
+      if (tf < minTf) { minTf = tf; minQ8 = tQ8; }
+      else if (tf == minTf && tQ8 < minQ8) { minQ8 = tQ8; }
+      if (tf > maxTf) { maxTf = tf; maxQ8 = tQ8; }
+      else if (tf == maxTf && tQ8 > maxQ8) { maxQ8 = tQ8; }
+      int16_t fixed = cfg.denoise ? (int16_t)((tFixed[idx] + tf) >> 1) : tf;
+      tFixed[idx] = fixed;
+      if (findExtrema) {
+        if (fixed < tFixed[minFIdx]) minFIdx = idx;
+        if (fixed > tFixed[maxFIdx]) maxFIdx = idx;
+      }
     }
   }
 
-  int32_t minF = cfg.scaleLocked ? lockedMinFixed : (int32_t)(minT * 16.0f);
-  int32_t maxF = cfg.scaleLocked ? lockedMaxFixed : (int32_t)(maxT * 16.0f);
+  int32_t minF = cfg.scaleLocked ? lockedMinFixed : minTf;
+  int32_t maxF = cfg.scaleLocked ? lockedMaxFixed : maxTf;
   if (!cfg.scaleLocked) { lockedMinFixed = minF; lockedMaxFixed = maxF; }
   int32_t span = maxF - minF;
   if (span < 64) { int32_t mid = (minF + maxF) >> 1; minF = mid - 32; span = 64; }
 
   uvcMinFixed = minF;
   uvcScaleQ8  = (255L << 8) / span;
-  if (cfg.crosshairMode == 0U || cfg.crosshairMode == 2U) {
-    // Keep extrema aligned with the fixed-point grid used by the renderer.
-    int minFIdx = 0, maxFIdx = 0;
-    for (int idx = 0; idx < 768; ++idx) {
-      if (tFixed[idx] < tFixed[minFIdx]) minFIdx = idx;
-      if (tFixed[idx] > tFixed[maxFIdx]) maxFIdx = idx;
-    }
+  if (findExtrema) {
     uvcMinIdx = minFIdx;
     uvcMaxIdx = maxFIdx;
   }
 
   if (cfg.hudMode != 2U) {
     char u = unitChar();
-    uvcCtrI = dispTemp(toGrid[12 * 32 + 16]);
+    uvcCtrI = dispTemp((float)toGridQ8[12 * 32 + 16] / MLX_TEMP_Q8_SCALE);
     snprintf(hudCtr, sizeof(hudCtr), "CTR:%3d%c ", uvcCtrI, u);
 
     char imageRate[8];
@@ -595,8 +645,8 @@ static void commitThermalFrame(void) {
     }
 
     if (cfg.hudMode == 0U) {
-      uvcMinI = dispTemp(minT);
-      uvcMaxI = dispTemp(maxT);
+      uvcMinI = dispTemp((float)minQ8 / MLX_TEMP_Q8_SCALE);
+      uvcMaxI = dispTemp((float)maxQ8 / MLX_TEMP_Q8_SCALE);
       if (batReadCount++ >= 7U) { uvcBatPct = readBatteryPct(); batReadCount = 0; }
       snprintf(hudBat, sizeof(hudBat), "BAT:%3u%% ", uvcBatPct);
       snprintf(hudImg, sizeof(hudImg), "IMG:%2u  ", activeImgCount);
@@ -887,21 +937,39 @@ static void drawCrosshairScanline(uint16_t y, uint16_t *line, int cx, int cy, ui
 void renderUiScanline(uint16_t y, uint16_t *line565) {
   memset(line565, 0, LCD_W * sizeof(uint16_t));
   if (y >= 24 && y < 216) {
-    int syAbs = y - 24, row = syAbs >> 3, sy = syAbs & 7, rNext = (row < 23) ? row + 1 : 23, wy0 = 8 - sy;
+    int syAbs = y - 24, row = syAbs >> 3, sy = syAbs & 7, rNext = (row < 23) ? row + 1 : 23;
     const int16_t *r0 = &tFixed[row * 32], *r1 = &tFixed[rNext * 32];
     uint16_t px = 4;
     if (appState == APP_USB) {
-      for (int col = 0; col < 32; ++col) {
-        int32_t k = ((r0[31 - col] - uvcMinFixed) * uvcScaleQ8) >> 8;
-        uint16_t c = rgb565Lut[k < 0 ? 0 : (k > 255 ? 255 : k)];
-        for (int sx = 0; sx < 8; ++sx) line565[px++] = c;
-      }
-    } else {
+      int sampleY = sy & ~1, wy0 = 8 - sampleY;
       for (int col = 0; col < 32; ++col) {
         int sc = 31 - col, sn = (sc > 0) ? sc - 1 : 0;
-        int32_t v0 = (r0[sc]*wy0 + r1[sc]*sy) >> 3, v1 = (r0[sn]*wy0 + r1[sn]*sy) >> 3;
-        int32_t i0 = (v0 - uvcMinFixed) * uvcScaleQ8, dI = (((v1 - uvcMinFixed) * uvcScaleQ8) - i0) >> 3, cI = i0;
-        for (int sx = 0; sx < 8; ++sx) { int32_t k = cI >> 8; line565[px++] = rgb565Lut[k<0?0:(k>255?255:k)]; cI += dI; }
+        int32_t v0 = (r0[sc] * wy0 + r1[sc] * sampleY) >> 3;
+        int32_t v1 = (r0[sn] * wy0 + r1[sn] * sampleY) >> 3;
+        int32_t i0 = (v0 - uvcMinFixed) * uvcScaleQ8;
+        int32_t dI = (((v1 - uvcMinFixed) * uvcScaleQ8) - i0) >> 3;
+        int32_t cI = i0;
+        for (int sx = 0; sx < 8; sx += 2) {
+          int32_t k = cI >> 8;
+          uint16_t color = rgb565Lut[k < 0 ? 0 : (k > 255 ? 255 : k)];
+          line565[px++] = color;
+          line565[px++] = color;
+          cI += dI * 2;
+        }
+      }
+    } else {
+      int wy0 = 8 - sy;
+      for (int col = 0; col < 32; ++col) {
+        int sc = 31 - col, sn = (sc > 0) ? sc - 1 : 0;
+        int32_t v0 = (r0[sc] * wy0 + r1[sc] * sy) >> 3;
+        int32_t v1 = (r0[sn] * wy0 + r1[sn] * sy) >> 3;
+        int32_t i0 = (v0 - uvcMinFixed) * uvcScaleQ8;
+        int32_t dI = (((v1 - uvcMinFixed) * uvcScaleQ8) - i0) >> 3, cI = i0;
+        for (int sx = 0; sx < 8; ++sx) {
+          int32_t k = cI >> 8;
+          line565[px++] = rgb565Lut[k < 0 ? 0 : (k > 255 ? 255 : k)];
+          cI += dI;
+        }
       }
     }
     if (cfg.hudMode != 2U) {
@@ -937,13 +1005,24 @@ void renderUiScanline(uint16_t y, uint16_t *line565) {
 void renderUiScanline160(uint16_t y, uint16_t *line565) {
   memset(line565, 0, 160U * sizeof(uint16_t));
   if (y >= 12U && y < 108U) {
-    int syAbs = y - 12, row = syAbs >> 2;
-    const int16_t *r0 = &tFixed[row * 32];
+    int syAbs = y - 12U, row = syAbs >> 2, sy = ((syAbs & 3) & 2) << 1;
+    int rNext = (row < 23) ? row + 1 : 23, wy0 = 8 - sy;
+    const int16_t *r0 = &tFixed[row * 32], *r1 = &tFixed[rNext * 32];
     uint16_t px = 2;
     for (int col = 0; col < 32; ++col) {
-      int32_t k = ((r0[31 - col] - uvcMinFixed) * uvcScaleQ8) >> 8;
-      uint16_t c = rgb565Lut[k < 0 ? 0 : (k > 255 ? 255 : k)];
-      line565[px++] = c; line565[px++] = c; line565[px++] = c; line565[px++] = c;
+      int sc = 31 - col, sn = (sc > 0) ? sc - 1 : 0;
+      int32_t v0 = (r0[sc] * wy0 + r1[sc] * sy) >> 3;
+      int32_t v1 = (r0[sn] * wy0 + r1[sn] * sy) >> 3;
+      int32_t i0 = (v0 - uvcMinFixed) * uvcScaleQ8;
+      int32_t dI = (((v1 - uvcMinFixed) * uvcScaleQ8) - i0) >> 3;
+      int32_t cI = i0;
+      for (int sample = 0; sample < 2; ++sample) {
+        int32_t k = cI >> 8;
+        uint16_t color = rgb565Lut[k < 0 ? 0 : (k > 255 ? 255 : k)];
+        line565[px++] = color;
+        line565[px++] = color;
+        cI += dI * 4;
+      }
     }
     if (cfg.hudMode != 2U) {
       uint16_t bc = rgb565Lut[(uint8_t)(255U - (syAbs * 255U) / 95U)];
@@ -1254,8 +1333,9 @@ void setup() {
     drawText(10, 10, "ERR EE", 0xFFE0, 0x0000); return;
   }
   if (!applyMlxConfig()) { drawText(10, 10, "ERR SENSOR CONFIG", 0xF800, 0x0000); return; }
-  i2cHighCycles = 1U; i2cLowCycles = 1U;
-  for (int i = 0; i < 768; ++i) { toGrid[i] = 25.0f; tFixed[i] = 25 * 16; }
+  i2cHighCycles = I2C_RUNTIME_DELAY_CYCLES;
+  i2cLowCycles = I2C_RUNTIME_DELAY_CYCLES;
+  for (int i = 0; i < 768; ++i) { toGridQ8[i] = 25 * MLX_TEMP_Q8_SCALE; tFixed[i] = 25 * 16; }
   commitThermalFrame();
   delay(200);
   drawVerticalGradientBar();

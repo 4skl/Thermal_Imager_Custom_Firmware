@@ -31,8 +31,8 @@ extern void renderUiScanline160(uint16_t y, uint16_t *line565);
 
 // UVC 1.1 Uncompressed YUY2 over a 64-byte bulk endpoint.
 #define UVC_MAX_W        320U
-#define UVC_PKT_MAX      642U // 2B header + up to 640B payload (one 320px YUY2 row)
-#define UVC_PAYLOAD_MAX  640U
+#define UVC_PKT_MAX      1282U // 2B header + up to 1280B payload
+#define UVC_PAYLOAD_MAX  1280U
 #define UVC_EP_MPS       64U
 #define UVC_HIGHRES_FPS  4UL
 #define UVC_LOWRES_FPS   16UL
@@ -87,7 +87,6 @@ static uint16_t uvcW = 320U, uvcH = 240U;
 static uint32_t uvcFrameBytes = 320UL * 240UL * 2UL;
 static uint8_t  uvcPktBuf[UVC_PKT_MAX];
 static uint16_t uvcLine565[UVC_MAX_W];
-static uint8_t  uvcYuy2Line[UVC_MAX_W * 2U];
 static uint16_t uvcYuvCacheColor[64];
 static uint8_t  uvcYuvCacheY[64], uvcYuvCacheU[64], uvcYuvCacheV[64], uvcYuvCacheValid[64];
 static int16_t  uvcCachedY = -1;
@@ -115,7 +114,7 @@ static uint8_t  uvcProbe[34] = {
   0x00, 0x00,             // wCompWindowSize
   0x0A, 0x00,             // wDelay = 10 ms
   0x00, 0x58, 0x02, 0x00, // dwMaxVideoFrameSize = 153,600
-  UVC_PKT_MAX & 0xFF, (UVC_PKT_MAX >> 8) & 0xFF, 0x00, 0x00, // dwMaxPayloadTransferSize = 642
+  UVC_PKT_MAX & 0xFF, (UVC_PKT_MAX >> 8) & 0xFF, 0x00, 0x00, // dwMaxPayloadTransferSize = 1282
   0x00, 0x6C, 0xDC, 0x02, // dwClockFrequency (48 MHz)
   0x03, 0x00, 0x00, 0x00  // bmFramingInfo = FID | EOF
 };
@@ -261,6 +260,7 @@ static uint16_t uvcBuildNextPacket(void) {
   uvcPktBuf[1] = 0x80U | (uvcFid & 1U) | (eof ? 0x02U : 0x00U);
 
   uint32_t copied = 0;
+  uint8_t *yuy2Line = reinterpret_cast<uint8_t *>(uvcLine565);
   while (copied < pay) {
     uint32_t rowStart = (uvcBytePos / rowBytes) * rowBytes;
     uint16_t y = (uint16_t)(rowStart / rowBytes);
@@ -272,8 +272,8 @@ static uint16_t uvcBuildNextPacket(void) {
       for (uint16_t i = 0; i < uvcW; ++i) {
         uint16_t c = uvcLine565[i];
         if (c != prevC) { uvcRgb565ToYuv(c, py, pu, pv); prevC = c; }
-        uvcYuy2Line[i * 2U]      = py;
-        uvcYuy2Line[i * 2U + 1U] = (i & 1U) ? pv : pu;
+        yuy2Line[i * 2U]      = py;
+        yuy2Line[i * 2U + 1U] = (i & 1U) ? pv : pu;
       }
       uvcCachedY = (int16_t)y;
     }
@@ -281,7 +281,7 @@ static uint16_t uvcBuildNextPacket(void) {
     uint32_t srcOff = uvcBytePos - rowStart;
     uint32_t chunk = rowBytes - srcOff;
     if (chunk > pay - copied) chunk = pay - copied;
-    memcpy(&uvcPktBuf[2U + copied], &uvcYuy2Line[srcOff], chunk);
+    memcpy(&uvcPktBuf[2U + copied], &yuy2Line[srcOff], chunk);
     copied += chunk;
     uvcBytePos += chunk;
   }
