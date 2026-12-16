@@ -106,7 +106,7 @@ static char hudCtr[16], hudParam[40], hudBat[16], hudImg[16], hudMax[10], hudMin
 static uint16_t hudBatCol = 0x07E0;
 
 static uint16_t i2cHighCycles = 80U, i2cLowCycles = 40U;
-static constexpr uint16_t I2C_RUNTIME_DELAY_CYCLES = 14U;
+static constexpr uint16_t I2C_RUNTIME_DELAY_CYCLES = 12U;
 static bool mlxReady = false, frozen = false;
 static bool liveDisplayDirty = true;
 static uint8_t subpageMask = 0;
@@ -301,7 +301,7 @@ static inline int fontIndex(char ch) { return (ch >= 0x20 && ch <= 0x7E) ? (ch -
 static inline __attribute__((always_inline)) void i2cDelayH(void) {
   if (i2cHighCycles == I2C_RUNTIME_DELAY_CYCLES) {
     __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); __NOP();
-    __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); __NOP();
+    __NOP(); __NOP(); __NOP(); __NOP(); __NOP();
     return;
   }
   for (uint16_t i = 0; i < i2cHighCycles; ++i) __NOP();
@@ -309,7 +309,7 @@ static inline __attribute__((always_inline)) void i2cDelayH(void) {
 static inline __attribute__((always_inline)) void i2cDelayL(void) {
   if (i2cLowCycles == I2C_RUNTIME_DELAY_CYCLES) {
     __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); __NOP();
-    __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); __NOP();
+    __NOP(); __NOP(); __NOP(); __NOP(); __NOP();
     return;
   }
   for (uint16_t i = 0; i < i2cLowCycles; ++i) __NOP();
@@ -545,6 +545,8 @@ static bool mlxCalculateTo(const MlxCal *c, uint8_t subpage, float emissivity) {
     return false;
   }
   float invAlphaMul = 1.0f / alphaMul;
+  float radianceScale = invEmiss * invAlphaMul;
+  float tgcScale = tgcCpOs * invAlphaMul;
   float ktaMul = c->invKtaScale * dTa;
   float kvF[4] = {1.0f + c->kv[0]*dV, 1.0f + c->kv[1]*dV, 1.0f + c->kv[2]*dV, 1.0f + c->kv[3]*dV};
 
@@ -553,10 +555,9 @@ static bool mlxCalculateTo(const MlxCal *c, uint8_t subpage, float emissivity) {
     for (int col = (rBit ^ (int)subpage); col < 32; col += 2) {
       int idx = rb + col;
       float ir = (float)s16(rawFrame[idx]) * kGain - (float)c->offset[idx] * (1.0f + (float)c->kta[idx] * ktaMul) * kvF[((col & 1) << 1) | rBit];
-      ir = ir * invEmiss - tgcCpOs;
       float invAlphaEff = c->invAlphaEff[idx];
       if (invAlphaEff == 0.0f) continue;
-      float to4 = (ir * invAlphaEff) * invAlphaMul + ta_r;
+      float to4 = ((ir * radianceScale) - tgcScale) * invAlphaEff + ta_r;
       float t = (to4 > 0.0f) ? (fastFourthRoot(to4) - 273.15f) : MLX_TEMP_MIN;
       float clamped = (t < MLX_TEMP_MIN) ? MLX_TEMP_MIN : ((t > MLX_TEMP_MAX) ? MLX_TEMP_MAX : t);
       toGridQ8[idx] = (int32_t)(clamped * MLX_TEMP_Q8_SCALE);
