@@ -80,7 +80,8 @@ struct MlxCal {
   uint8_t resolutionEE;
   float invAlphaEff[768];
   int16_t offset[768];
-  int16_t kta[768];
+  int16_t ktaBase[4], ktaRemShift;
+  uint8_t ktaCode[768];
   uint8_t badPix[96];
   bool valid;
 };
@@ -247,11 +248,11 @@ static const uint16_t fourthRootPow2Q15[4] = {
   32768, 38968, 46341, 55109
 };
 
-static inline float fastFourthRoot(float x) {
-  union FloatBits { float f; uint32_t u; } value = {x}, scale;
+static inline int32_t fastFourthRootTempQ8(float x) {
+  union FloatBits { float f; uint32_t u; } value = {x};
   uint32_t exponentBits = (value.u >> 23) & 0xFFU;
-  if (exponentBits == 0U) return 0.0f;
-  if (exponentBits == 0xFFU) return x;
+  if (exponentBits == 0U) return (int32_t)(MLX_TEMP_MIN * MLX_TEMP_Q8_SCALE);
+  if (exponentBits == 0xFFU) return (int32_t)(MLX_TEMP_MAX * MLX_TEMP_Q8_SCALE);
 
   int32_t exponent = (int32_t)exponentBits - 127;
   int32_t power = exponent / 4;
@@ -265,8 +266,15 @@ static inline float fastFourthRoot(float x) {
   uint32_t rootQ15 = fourthRootMantissaQ15[index] + ((delta * position + 65536U) >> 17);
   uint32_t rootQ16 = (rootQ15 * fourthRootPow2Q15[remainder] + 8192U) >> 14;
   if (rootQ16 >= 131072U) { rootQ16 >>= 1; ++power; }
-  scale.u = ((uint32_t)(power + 127) << 23) | ((rootQ16 - 65536U) << 7);
-  return scale.f;
+  if (power < 0) return (int32_t)(MLX_TEMP_MIN * MLX_TEMP_Q8_SCALE);
+  if (power >= 10) return (int32_t)(MLX_TEMP_MAX * MLX_TEMP_Q8_SCALE);
+
+  int32_t temperatureQ8 = ((int32_t)(rootQ16 << power) - 17901158L) / 256;
+  if (temperatureQ8 < (int32_t)(MLX_TEMP_MIN * MLX_TEMP_Q8_SCALE))
+    return (int32_t)(MLX_TEMP_MIN * MLX_TEMP_Q8_SCALE);
+  if (temperatureQ8 > (int32_t)(MLX_TEMP_MAX * MLX_TEMP_Q8_SCALE))
+    return (int32_t)(MLX_TEMP_MAX * MLX_TEMP_Q8_SCALE);
+  return temperatureQ8;
 }
 
 static const uint8_t font5x7[][5] = {
@@ -436,6 +444,8 @@ static bool mlxExtractCal(const uint16_t *ee, MlxCal *c) {
   c->kv[2] = (float)signExtend((ee[52] & 0x00F0U) >> 4,  4) / kvScaleDiv;
   c->kv[3] = (float)signExtend(ee[52] & 0x000FU,         4) / kvScaleDiv;
   int16_t ktaRC[4] = {(int8_t)(ee[54]>>8), (int8_t)ee[54], (int8_t)(ee[55]>>8), (int8_t)ee[55]};
+  memcpy(c->ktaBase, ktaRC, sizeof(ktaRC));
+  c->ktaRemShift = ktaRemShift;
   c->ksTa = (float)(int8_t)(ee[60] >> 8) / 8192.0f;
   c->tGC  = (float)(int8_t)ee[60] / 32.0f;
   float ksToScale = powf(2.0f, (float)((ee[63] & 0x000FU) + 8U));
@@ -471,7 +481,8 @@ static bool mlxExtractCal(const uint16_t *ee, MlxCal *c) {
                              isfinite(alphaEff) && alphaEff > 1e-12f)
                                 ? 1.0f / alphaEff
                                 : 0.0f;
-      c->kta[idx] = (int16_t)(ktaRC[((col & 1) << 1) | (row & 1)] + signExtend((pixEe & 0x000EU) >> 1, 3) * ktaRemShift);
+      uint8_t ktaGroup = (uint8_t)(((col & 1) << 1) | (row & 1));
+      c->ktaCode[idx] = (uint8_t)((ktaGroup << 3) | ((pixEe >> 1) & 7U));
     }
   }
   c->valid = true; return true;
@@ -549,18 +560,28 @@ static bool mlxCalculateTo(const MlxCal *c, uint8_t subpage, float emissivity) {
   float tgcScale = tgcCpOs * invAlphaMul;
   float ktaMul = c->invKtaScale * dTa;
   float kvF[4] = {1.0f + c->kv[0]*dV, 1.0f + c->kv[1]*dV, 1.0f + c->kv[2]*dV, 1.0f + c->kv[3]*dV};
+  float offsetFactor[32];
+  for (uint8_t group = 0; group < 4U; ++group) {
+    for (uint8_t remCode = 0; remCode < 8U; ++remCode) {
+      int16_t kta = (int16_t)(c->ktaBase[group] +
+                              signExtend(remCode, 3U) * c->ktaRemShift);
+      offsetFactor[group * 8U + remCode] =
+          (1.0f + (float)kta * ktaMul) * kvF[group];
+    }
+  }
 
   for (int row = 0; row < 24; ++row) {
     int rb = row * 32, rBit = row & 1;
     for (int col = (rBit ^ (int)subpage); col < 32; col += 2) {
       int idx = rb + col;
-      float ir = (float)s16(rawFrame[idx]) * kGain - (float)c->offset[idx] * (1.0f + (float)c->kta[idx] * ktaMul) * kvF[((col & 1) << 1) | rBit];
+      float ir = (float)s16(rawFrame[idx]) * kGain -
+                 (float)c->offset[idx] * offsetFactor[c->ktaCode[idx]];
       float invAlphaEff = c->invAlphaEff[idx];
       if (invAlphaEff == 0.0f) continue;
       float to4 = ((ir * radianceScale) - tgcScale) * invAlphaEff + ta_r;
-      float t = (to4 > 0.0f) ? (fastFourthRoot(to4) - 273.15f) : MLX_TEMP_MIN;
-      float clamped = (t < MLX_TEMP_MIN) ? MLX_TEMP_MIN : ((t > MLX_TEMP_MAX) ? MLX_TEMP_MAX : t);
-      toGridQ8[idx] = (int32_t)(clamped * MLX_TEMP_Q8_SCALE);
+      toGridQ8[idx] = (to4 > 0.0f)
+          ? fastFourthRootTempQ8(to4)
+          : (int32_t)(MLX_TEMP_MIN * MLX_TEMP_Q8_SCALE);
     }
   }
   mlxCalculateUs = micros() - calculateStartUs;
