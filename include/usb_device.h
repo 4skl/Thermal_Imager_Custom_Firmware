@@ -34,8 +34,7 @@ extern void renderUiScanline160(uint16_t y, uint16_t *line565);
 #define UVC_PKT_MAX      1282U // 2B header + up to 1280B payload
 #define UVC_PAYLOAD_MAX  1280U
 #define UVC_EP_MPS       64U
-#define UVC_PMA_BUF0     0x0A0U
-#define UVC_PMA_BUF1     0x0E0U
+#define UVC_PMA_BUF0     0x0A0U // single 64-byte bulk-IN buffer (PMA)
 #define UVC_HIGHRES_FPS  4UL
 #define UVC_LOWRES_FPS   16UL
 #define UVC_HIGHRES_INTERVAL 2500000UL
@@ -88,10 +87,6 @@ static bool     uvcLowRes = false;
 static uint16_t uvcW = 320U, uvcH = 240U;
 static uint32_t uvcFrameBytes = 320UL * 240UL * 2UL;
 static uint8_t  uvcPktBuf[UVC_PKT_MAX];
-static bool     uvcDbTransferActive = false;
-static uint16_t uvcDbTransferLength = 0;
-static uint16_t uvcDbBytesLoaded = 0;
-static uint16_t uvcDbBytesRemaining = 0;
 static uint16_t uvcLine565[UVC_MAX_W];
 static uint16_t uvcYuvCacheColor[64];
 static uint8_t  uvcYuvCacheY[64], uvcYuvCacheU[64], uvcYuvCacheV[64], uvcYuvCacheValid[64];
@@ -158,14 +153,21 @@ static uint8_t uvcCfgDesc[158] = {
   17, 0x24, 0x02, 1, 0x01, 0x02, 0, 0, 0,0, 0,0, 0,0, 2, 0,0,
   // VC Output Terminal: USB Streaming (9)
   9, 0x24, 0x03, 2, 0x01, 0x01, 0, 1, 0,
-  // VS Interface 1 Alt 0 (9): the bulk endpoint is active in the only alternate setting
+  // VS Interface 1 (9): MUST stay a single alternate setting. The Linux uvc
+  // driver picks the isoc path when num_altsetting > 1 (uvc_init_video), which
+  // fails for this bulk-only device; real bulk UVC webcams expose one alt.
   9, 4, 1, 0, 1, 0x0E, 0x02, 0x00, 0,
   // VS Input Header (14) - total VS = 77
   14, 0x24, 0x01, 1, 77, 0, 0x81, 0, 2, 0, 0, 0, 1, 0,
   // VS Uncompressed Format: YUY2 (27)
   27, 0x24, 0x04, 1, 1,
   'Y','U','Y','2', 0x00,0x00, 0x10,0x00, 0x80,0x00, 0x00,0xAA,0x00,0x38,0x9B,0x71,
-  16, 1, 0, 0, 0, 0,
+  // Uncompressed Format Descriptor has NO bmFlags field (that exists only in
+  // the MJPEG/compressed format). Layout after the GUID: bpp, defaultFrameIdx,
+  // aspectX, aspectY, interlaceFlags, copyProtect. A stray bmFlags byte here
+  // shifted everything: defaultFrameIndex=0 (invalid, indices start at 1) made
+  // Windows usbvideo.sys reject the config -> Code 10 (proven by USBPcap cap6).
+  16, 1, 0, 0, 0, 0,  // bpp=16, bDefaultFrameIndex=1 (the only frame), aspect 0:0, non-interlaced, no copy protect
   // VS Uncompressed Frame (30, starts at byte 115 — patched by uvcConfigureRes)
   30, 0x24, 0x05, 1, 0,
   320 & 0xFF, 320 >> 8, 240 & 0xFF, 240 >> 8,
@@ -296,81 +298,19 @@ static uint16_t uvcBuildNextPacket(void) {
   return (uint16_t)(2U + pay);
 }
 
-static void uvcDbLoadNext(PCD_HandleTypeDef *p, bool buffer0) {
-  if (uvcDbBytesLoaded >= uvcDbTransferLength) return;
-
-  uint16_t len = (uint16_t)(uvcDbTransferLength - uvcDbBytesLoaded);
-  if (len > UVC_EP_MPS) len = UVC_EP_MPS;
-  uint16_t pmaAddr = buffer0 ? p->IN_ep[1].pmaaddr0 : p->IN_ep[1].pmaaddr1;
-  if (buffer0) PCD_SET_EP_DBUF0_CNT(p->Instance, 1, 1, len);
-  else         PCD_SET_EP_DBUF1_CNT(p->Instance, 1, 1, len);
-  USB_WritePMA(p->Instance, &uvcPktBuf[uvcDbBytesLoaded], pmaAddr, len);
-  uvcDbBytesLoaded += len;
-}
-
-static void uvcDbStartTransfer(PCD_HandleTypeDef *p, uint16_t len) {
-  uvcDbTransferLength = len;
-  uvcDbBytesLoaded = 0;
-  uvcDbBytesRemaining = len;
-  uvcDbTransferActive = true;
-
-  uint16_t ep = PCD_GET_ENDPOINT(p->Instance, 1);
-  if (ep & USB_EP_DTOG_TX) {
-    uvcDbLoadNext(p, false);
-    uvcDbLoadNext(p, true);
-  } else {
-    uvcDbLoadNext(p, true);
-    uvcDbLoadNext(p, false);
-  }
-  PCD_SET_EP_TX_STATUS(p->Instance, 1, USB_EP_TX_VALID);
-}
-
-static void uvcPrepareDoubleBuffer(PCD_HandleTypeDef *p) {
-  if ((PCD_GET_ENDPOINT(p->Instance, 1) & USB_EP_DTOG_RX) == 0U) {
-    PCD_RX_DTOG(p->Instance, 1);
-  }
-}
-
-static void uvcServiceDoubleBufferedIn(PCD_HandleTypeDef *p) {
-  uint16_t ep = PCD_GET_ENDPOINT(p->Instance, 1);
-  if ((ep & USB_EP_CTR_TX) == 0U) return;
-
-  PCD_CLEAR_TX_EP_CTR(p->Instance, 1);
-  if (!uvcDbTransferActive) {
-    PCD_SET_EP_DBUF0_CNT(p->Instance, 1, 1, 0);
-    PCD_SET_EP_DBUF1_CNT(p->Instance, 1, 1, 0);
-    PCD_SET_EP_TX_STATUS(p->Instance, 1, USB_EP_TX_NAK);
-    return;
-  }
-
-  uint16_t sent = (ep & USB_EP_DTOG_TX)
-      ? PCD_GET_EP_DBUF0_CNT(p->Instance, 1)
-      : PCD_GET_EP_DBUF1_CNT(p->Instance, 1);
-  if (sent >= uvcDbBytesRemaining) uvcDbBytesRemaining = 0;
-  else uvcDbBytesRemaining -= sent;
-
-  PCD_RX_DTOG(p->Instance, 1);
-  if (uvcDbBytesRemaining == 0U) {
-    PCD_SET_EP_DBUF0_CNT(p->Instance, 1, 1, 0);
-    PCD_SET_EP_DBUF1_CNT(p->Instance, 1, 1, 0);
-    uvcDbTransferActive = false;
-    PCD_SET_EP_TX_STATUS(p->Instance, 1, USB_EP_TX_NAK);
-    HAL_PCD_DataInStageCallback(p, 1);
-    return;
-  }
-
-  if (uvcDbBytesLoaded < uvcDbTransferLength) {
-    bool buffer0 = (PCD_GET_ENDPOINT(p->Instance, 1) & USB_EP_DTOG_TX) != 0U;
-    uvcDbLoadNext(p, buffer0);
-  }
-  PCD_SET_EP_TX_STATUS(p->Instance, 1, USB_EP_TX_VALID);
-}
-
+// Single-buffered bulk IN via the HAL's proven multi-packet path:
+// HAL_PCD_EP_Transmit arms one 64-byte USB packet, the HAL CTR handler
+// chains the rest and fires DataInStageCallback once the whole UVC payload
+// (<= 1282 bytes) has been acknowledged. The former hand-rolled double
+// buffer desynchronised DTOG_RX on Windows (unconditional PCD_RX_DTOG per
+// packet instead of ST's conditional toggle in HAL_PCD_EP_DB_Transmit),
+// which left EP 0x81 pointing at an empty buffer -> permanent NAK -> host
+// bulk URB timeout / ABORT_PIPE (proven by USBPcap cap7).
 static void uvcSendNextInIsr(PCD_HandleTypeDef *p) {
   if (!uvcStreaming) return;
   uvcTxCount++;
   uint16_t len = uvcBuildNextPacket();
-  uvcDbStartTransfer(p, len);
+  HAL_PCD_EP_Transmit(p, 0x81, uvcPktBuf, len);
 }
 
 static void uvcScheduleNextFrame(void) {
@@ -536,7 +476,6 @@ extern "C" void HAL_PCD_ResetCallback(PCD_HandleTypeDef *p) {
   usbConfig = 0; botState = BOT_IDLE; ep0TxRem = 0; mscNeedSector = false;
   uvcStreaming = false; uvcTxCount = 0; uvcAltSet = 0; usbSetupLogIdx = 0;
   uvcFrameWaiting = false; uvcStartPending = false; uvcSofCount = 0;
-  uvcDbTransferActive = false; uvcDbTransferLength = 0; uvcDbBytesLoaded = 0; uvcDbBytesRemaining = 0;
   uvcCachedY = -1; uvcControlPending = false; uvcEndpointOpen = false; uvcVcError = 0;
   memcpy(uvcProbe, uvcProbeDef, sizeof(uvcProbe)); memcpy(uvcCommit, uvcProbeDef, sizeof(uvcCommit));
   HAL_PCD_EP_Open(p, 0x00, 64, EP_TYPE_CTRL);
@@ -607,24 +546,40 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
   switch (bReq) {
     case 0x00: ep0Buf[0] = 0; ep0Buf[1] = 0; ep0Send(ep0Buf, 2, wLen); break;
     case 0x01:
-      if ((bmReq & 0x1F) == 2 && wVal == 0 && usbRunMode == USB_MSC && botState != BOT_FATAL) {
+      if ((bmReq & 0x1F) == 2 && wVal == 0 && (uint8_t)wIdx == 0x00) {
+        // CLEAR_FEATURE(ENDPOINT_HALT) on EP0: clear the stall so the control
+        // pipe recovers (hosts use this after any stalled control transfer).
+        HAL_PCD_EP_ClrStall(p, 0x00);
+        HAL_PCD_EP_ClrStall(p, 0x80);
+      } else if ((bmReq & 0x1F) == 2 && wVal == 0 && usbRunMode == USB_MSC && botState != BOT_FATAL) {
         HAL_PCD_EP_ClrStall(p, (uint8_t)wIdx);
         if (botState == BOT_STALLED && (uint8_t)wIdx == stalledEp) mscSendCsw(1);
         else if (botState == BOT_IDLE && (uint8_t)wIdx == 0x01) HAL_PCD_EP_Receive(p, 0x01, ep1OutBuf, 64);
       } else if ((bmReq & 0x1F) == 2 && wVal == 0 && usbRunMode == USB_UVC &&
                  (uint8_t)wIdx == 0x81) {
         uvcStreaming = false; uvcStartPending = false; uvcFrameWaiting = false;
-        uvcDbTransferActive = false;
         uvcBytePos = 0; uvcFid = 0; uvcCachedY = -1;
         if (uvcEndpointOpen) {
           HAL_PCD_EP_Close(p, 0x81);
           uvcEndpointOpen = false;
         }
         uvcEndpointOpen = HAL_PCD_EP_Open(p, 0x81, UVC_EP_MPS, EP_TYPE_BULK) == HAL_OK;
-        if (uvcEndpointOpen) uvcPrepareDoubleBuffer(p);
         HAL_PCD_EP_ClrStall(p, 0x81);
       }
       ep0Ack(); break;
+    case 0x02: // SET_FEATURE
+      if ((bmReq & 0x1F) == 2 && wVal == 0 && usbRunMode == USB_UVC && (uint8_t)wIdx == 0x81) {
+        // ENDPOINT_HALT on the streaming EP: quiesce it and ACK cleanly.
+        // Windows/MF uses this to stop/recover the pipe; stalling EP0 here
+        // (the old default-case behaviour) would wedge the whole device.
+        uvcStreaming = false; uvcStartPending = false; uvcFrameWaiting = false;
+        uvcBytePos = 0; uvcFid = 0; uvcCachedY = -1;
+        if (uvcEndpointOpen) HAL_PCD_EP_SetStall(p, 0x81);
+        ep0Ack();
+      } else {
+        ep0Stall();
+      }
+      break;
     case 0x03: ep0Ack(); break;
     case 0x05: HAL_PCD_SetAddress(p, (uint8_t)(wVal & 0x7F)); ep0Ack(); break;
     case 0x06: {
@@ -657,13 +612,10 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
           }
           uvcStreaming = false; uvcAltSet = 0; uvcCachedY = -1;
           uvcFrameWaiting = false; uvcStartPending = false;
-          uvcDbTransferActive = false;
           uvcEndpointOpen = HAL_PCD_EP_Open(p, 0x81, UVC_EP_MPS, EP_TYPE_BULK) == HAL_OK;
-          if (uvcEndpointOpen) uvcPrepareDoubleBuffer(p);
         }
       } else if (usbRunMode == USB_UVC) {
         uvcStreaming = false; uvcAltSet = 0; uvcFrameWaiting = false; uvcStartPending = false;
-        uvcDbTransferActive = false;
         if (uvcEndpointOpen) {
           HAL_PCD_EP_Close(p, 0x81);
           uvcEndpointOpen = false;
@@ -671,13 +623,16 @@ extern "C" void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *p) {
       }
       ep0Ack(); break;
     case 0x0A: // GET_INTERFACE
-      ep0Buf[0] = 0;
+      ep0Buf[0] = (usbRunMode == USB_UVC && wIdx == 1) ? uvcAltSet : 0;
       ep0Send(ep0Buf, 1, wLen);
       break;
     case 0x0B: // SET_INTERFACE
-      if (usbRunMode == USB_UVC && ((wIdx == 1 && wVal != 0U) || (wIdx == 0 && wVal != 0U) || wIdx > 1U)) { ep0Stall(); break; }
+      // VS interface 1 has alt 0 (idle) + alt 1 (streaming); the bulk EP is
+      // open in both, so accept either. Stalling alt!=0 broke Windows/Android,
+      // which select the streaming alternate setting before starting the stream.
+      if (usbRunMode == USB_UVC && ((wIdx == 1 && wVal > 1U) || (wIdx == 0 && wVal != 0U) || wIdx > 1U)) { ep0Stall(); break; }
       if (usbRunMode == USB_UVC && wIdx == 1) {
-        uvcAltSet = 0;
+        uvcAltSet = (uint8_t)wVal;
       }
       ep0Ack();
       break;
@@ -695,6 +650,7 @@ extern "C" void HAL_PCD_DataInStageCallback(PCD_HandleTypeDef *p, uint8_t epnum)
         uvcStreaming = true;
         uvcFrameWaiting = false; uvcFrameIntervalFrac = 0; uvcFrameStartSof = uvcSofCount;
         uvcBytePos = 0; uvcFid = 0; uvcCachedY = -1;
+        HAL_PCD_EP_ClrStall(p, 0x81);         // a fresh COMMIT resumes a halted EP
         uvcSendNextInIsr(p);
       }
     }
@@ -734,11 +690,12 @@ extern "C" void HAL_PCD_DataOutStageCallback(PCD_HandleTypeDef *p, uint8_t epnum
     if (uvcControlPending) {
       uint32_t rxLen = HAL_PCD_EP_GetRxCount(p, 0x00);
       uvcControlPending = false;
-      if (rxLen != uvcControlLength) { uvcVcError = 0x08; HAL_PCD_EP_SetStall(p, 0x00); return; }
+      if (rxLen != uvcControlLength) { uvcVcError = 0x08; HAL_PCD_EP_SetStall(p, 0x00); HAL_PCD_EP_SetStall(p, 0x80); return; }
       uint8_t *dst = (uvcControlSel == 1) ? uvcProbe : uvcCommit;
       if (uvcControlSel == 2 && ((uvcRx[2] != 0 && uvcRx[2] != 1) || (uvcRx[3] != 0 && uvcRx[3] != 1))) {
         uvcVcError = 0x04;                    // COMMIT of a format/frame we do not have
         HAL_PCD_EP_SetStall(p, 0x00);
+        HAL_PCD_EP_SetStall(p, 0x80);
         return;
       }
       dst[0] = uvcRx[0]; dst[1] = uvcRx[1];   // keep the host's bmHint, everything else is ours
@@ -765,14 +722,8 @@ extern "C" void HAL_PCD_DataOutStageCallback(PCD_HandleTypeDef *p, uint8_t epnum
 }
 
 extern "C" void USB_LP_CAN1_RX0_IRQHandler(void) {
-  // Keep the GD32 UVC packet sequence out of the STM32 HAL double-buffer ISR.
-  if ((USB->ISTR & USB_ISTR_RESET) == 0U && usbRunMode == USB_UVC && uvcEndpointOpen) {
-    uvcServiceDoubleBufferedIn(&hpcd);
-    const uint16_t halEvents = USB_ISTR_CTR | USB_ISTR_PMAOVR | USB_ISTR_ERR |
-                               USB_ISTR_WKUP | USB_ISTR_SUSP | USB_ISTR_RESET |
-                               USB_ISTR_SOF | USB_ISTR_ESOF;
-    if ((USB->ISTR & halEvents) == 0U) return;
-  }
+  // The HAL PCD IRQ owns everything now: EP1 bulk-IN multi-packet chaining
+  // and the UVC frame-scheduling callbacks. No custom EP1 pre-service.
   HAL_PCD_IRQHandler(&hpcd);
 }
 
@@ -782,7 +733,6 @@ static bool usbStart(UsbRunMode mode) {
   ep0TxRem = 0; mscNeedSector = false;
   uvcStreaming = false; uvcTxCount = 0; uvcAltSet = 0; usbSetupLogIdx = 0;
   uvcFrameWaiting = false; uvcStartPending = false; uvcSofCount = 0;
-  uvcDbTransferActive = false; uvcDbTransferLength = 0; uvcDbBytesLoaded = 0; uvcDbBytesRemaining = 0;
   uvcCachedY = -1; uvcControlPending = false; uvcEndpointOpen = false;
   usbBuildSerial();
 
@@ -807,8 +757,7 @@ static bool usbStart(UsbRunMode mode) {
   if (mode == USB_UVC) {
     HAL_PCDEx_PMAConfig(&hpcd, 0x00, PCD_SNG_BUF, 0x020);
     HAL_PCDEx_PMAConfig(&hpcd, 0x80, PCD_SNG_BUF, 0x060);
-    HAL_PCDEx_PMAConfig(&hpcd, 0x81, PCD_DBL_BUF,
-                        ((uint32_t)UVC_PMA_BUF1 << 16) | UVC_PMA_BUF0);
+    HAL_PCDEx_PMAConfig(&hpcd, 0x81, PCD_SNG_BUF, UVC_PMA_BUF0);
   } else {
     HAL_PCDEx_PMAConfig(&hpcd, 0x00, PCD_SNG_BUF, 0x040);
     HAL_PCDEx_PMAConfig(&hpcd, 0x80, PCD_SNG_BUF, 0x080);
@@ -832,7 +781,6 @@ static void usbStop(void) {
   usbRunMode = USB_OFF; usbConfig = 0; ep0TxRem = 0;
   mscNeedSector = false; uvcStreaming = false; uvcTxCount = 0; uvcAltSet = 0;
   uvcFrameWaiting = false; uvcStartPending = false;
-  uvcDbTransferActive = false;
   uvcCachedY = -1; uvcControlPending = false; uvcEndpointOpen = false;
 }
 
